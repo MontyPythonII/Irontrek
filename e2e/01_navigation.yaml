@@ -1,0 +1,55 @@
+# Every tab opens with the seeded sample plan, and system back from a tab returns to Home first.
+appId: io.github.montypythonii.irontrek.rn
+name: Navigation and sample data
+---
+- runFlow: subflows/launch_fresh.yaml
+- assertVisible: "Iron Trek"
+- assertVisible: "Hypertrophy Block A"
+- assertVisible: "UPCOMING"
+
+- tapOn:
+    id: "tab-Exercises"
+- assertVisible:
+    id: "exerciseSearch"
+- assertVisible:
+    id: "exerciseCard-Barbell Back Squat"
+
+- tapOn:
+    id: "tab-Routines"
+- assertVisible:
+    id: "routineCard-Core & Mobility"
+- assertVisible: "Push Day"
+
+- tapOn:
+    id: "tab-Schedules"
+- assertVisible:
+    id: "scheduleCard-Hypertrophy Block A"
+- assertVisible: "5/7 training days.*"
+
+- tapOn:
+    id: "tab-Progress"
+- assertVisible:
+    id: "calendarTitle"
+- tapOn:
+    id: "progressTab-Exercises"
+- assertVisible: "Barbell Back Squat"
+- tapOn:
+    id: "progressTab-Calendar"
+- tapOn:
+    id: "calendarView-week"
+- tapOn:
+    id: "calendarNext"
+- tapOn:
+    id: "calendarView-month"
+
+- back
+- assertVisible:
+    id: "homeScreen"
+
+- tapOn:
+    id: "settingsButton"
+- assertVisible: "Settings"
+- assertVisible: "APPEARANCE"
+- back
+- assertVisible:
+    id: "homeScreen"

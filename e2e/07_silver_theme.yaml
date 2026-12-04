@@ -1,0 +1,100 @@
+# Silver is the default accent; the app is toured in light and dark mode with screenshots for review, then another accent is tried and Silver restored.
+appId: io.github.montypythonii.irontrek.rn
+name: Silver theme
+---
+- runFlow: subflows/launch_fresh.yaml
+- takeScreenshot: silver_light_home
+- tapOn:
+    id: "settingsButton"
+- assertVisible:
+    id: "accent-Silver"
+    selected: true
+- assertNotVisible:
+    id: "accent-Bronze"
+- assertVisible:
+    id: "accent-Teal"
+    selected: false
+- takeScreenshot: silver_light_settings
+
+# Dark mode.
+- tapOn:
+    id: "theme-dark"
+- takeScreenshot: silver_dark_settings
+- back
+- assertVisible:
+    id: "homeScreen"
+- assertVisible: "Hypertrophy Block A"
+- takeScreenshot: silver_dark_home
+- tapOn:
+    id: "tab-Exercises"
+- assertVisible:
+    id: "exerciseSearch"
+- takeScreenshot: silver_dark_exercises
+- tapOn:
+    id: "tab-Routines"
+- assertVisible: "Push Day"
+- takeScreenshot: silver_dark_routines
+- tapOn:
+    id: "tab-Schedules"
+- assertVisible:
+    id: "scheduleCard-Hypertrophy Block A"
+- takeScreenshot: silver_dark_schedules
+- tapOn:
+    id: "tab-Progress"
+- assertVisible:
+    id: "calendarTitle"
+- takeScreenshot: silver_dark_progress
+- tapOn:
+    id: "tab-Routines"
+- scrollUntilVisible:
+    element:
+      id: "startRoutine-Upper Body"
+    direction: DOWN
+- tapOn:
+    id: "startRoutine-Upper Body"
+- assertVisible: "0 of 4 exercises done"
+- tapOn:
+    id: "slot1-start"
+- tapOn:
+    id: "s1set1-done"
+- assertVisible:
+    id: "restChip"
+- takeScreenshot: silver_dark_workout
+- tapOn:
+    id: "skipRest"
+- tapOn:
+    id: "finishWorkout"
+- tapOn:
+    id: "confirmButton"
+- assertVisible:
+    id: "routineCard-Upper Body"
+
+# Another accent takes over the selection, and Silver can be picked again.
+- tapOn:
+    id: "tab-Home"
+- tapOn:
+    id: "settingsButton"
+- tapOn:
+    id: "accent-Teal"
+- assertVisible:
+    id: "accent-Teal"
+    selected: true
+- assertVisible:
+    id: "accent-Silver"
+    selected: false
+- tapOn:
+    id: "accent-Silver"
+- assertVisible:
+    id: "accent-Silver"
+    selected: true
+- tapOn:
+    id: "theme-light"
+- back
+- assertVisible:
+    id: "homeScreen"
+- tapOn:
+    id: "tab-Exercises"
+- takeScreenshot: silver_light_exercises
+- tapOn:
+    id: "tab-Progress"
+- takeScreenshot: silver_light_progress

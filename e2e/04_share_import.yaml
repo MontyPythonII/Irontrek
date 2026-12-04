@@ -1,0 +1,49 @@
+# Shares a routine as a code, then pastes it into the import screen and imports a second copy.
+appId: io.github.montypythonii.irontrek.rn
+name: Share and import
+---
+- runFlow: subflows/launch_fresh.yaml
+- tapOn:
+    id: "tab-Routines"
+- tapOn:
+    id: "routineMenu-Push Day"
+- tapOn:
+    id: "menuShare"
+- assertVisible:
+    id: "qrCode"
+- assertVisible: "5 exercises · 17 sets"
+- tapOn:
+    id: "copyCode"
+- assertVisible: "Code copied"
+- back
+
+- tapOn:
+    id: "tab-Schedules"
+- tapOn:
+    id: "importAction"
+- tapOn:
+    id: "pasteButton"
+- assertVisible:
+    id: "importPreview"
+- tapOn:
+    id: "importButton"
+- assertVisible: "Imported routine \"Push Day\""
+- tapOn:
+    id: "doneButton"
+
+- tapOn:
+    id: "tab-Routines"
+# The import adds a second Push Day next to the original five routines.
+- assertVisible: "6 ROUTINES"
+
+# A code that is not a share code is rejected.
+- tapOn:
+    id: "tab-Schedules"
+- tapOn:
+    id: "importAction"
+- tapOn:
+    id: "shareCodeInput"
+- inputText: "hello"
+- hideKeyboard
+- assertVisible:
+    id: "importError"

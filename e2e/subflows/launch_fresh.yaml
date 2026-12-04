@@ -1,0 +1,12 @@
+# Starts the app from a clean install state: the first launch seeds the sample plan, and notification permission is pre-granted so the workout screen's prompt never blocks a flow.
+appId: io.github.montypythonii.irontrek.rn
+---
+- launchApp:
+    clearState: true
+    permissions:
+      notifications: allow
+      camera: allow
+- extendedWaitUntil:
+    visible:
+      id: "homeScreen"
+    timeout: 20000

@@ -1,0 +1,75 @@
+# Runs part of a workout: sets, rest timer and skip, skipping an exercise, finishing early, then checks the day log and the exercise's progress charts.
+appId: io.github.montypythonii.irontrek.rn
+name: Active workout
+---
+- runFlow: subflows/launch_fresh.yaml
+- tapOn:
+    id: "tab-Routines"
+- scrollUntilVisible:
+    element:
+      id: "startRoutine-Upper Body"
+    direction: DOWN
+- tapOn:
+    id: "startRoutine-Upper Body"
+- assertVisible: "Upper Body"
+- assertVisible: "0 of 4 exercises done"
+- assertVisible: "Finish early"
+
+- tapOn:
+    id: "slot1-start"
+- tapOn:
+    id: "s1set1-done"
+- assertVisible:
+    id: "restChip"
+- tapOn:
+    id: "skipRest"
+- assertNotVisible:
+    id: "restChip"
+- tapOn:
+    id: "s1set2-skip"
+- assertVisible: "Skipped"
+- tapOn:
+    id: "s1set3-done"
+- tapOn:
+    id: "skipRest"
+- tapOn:
+    id: "s1set4-done"
+- tapOn:
+    id: "slot1-complete"
+- assertVisible:
+    id: "slot1-done"
+- assertVisible: "1 of 4 exercises done"
+
+- tapOn:
+    id: "slot2-skip"
+- assertVisible:
+    id: "slot2-skipped"
+
+- tapOn:
+    id: "finishWorkout"
+- assertVisible: "Finish early?"
+- tapOn:
+    id: "confirmButton"
+- assertVisible:
+    id: "routineCard-Upper Body"
+
+# The day log shows the routine as partial with the logged exercise.
+- tapOn:
+    id: "tab-Home"
+- tapOn:
+    id: "todayLogButton"
+- assertVisible: "Dumbbell Bench Press"
+- assertVisible: "3/4 sets"
+- back
+
+# The exercise now has a progress history.
+- tapOn:
+    id: "tab-Progress"
+- tapOn:
+    id: "progressTab-Exercises"
+- tapOn:
+    id: "progressCard-Dumbbell Bench Press"
+- assertVisible:
+    id: "progressSummary"
+- assertVisible: "ESTIMATED 1RM"
+- assertVisible: "Sessions|SESSIONS"

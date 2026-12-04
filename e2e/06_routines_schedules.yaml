@@ -1,0 +1,73 @@
+# Builds a routine with an alternative exercise, then a schedule that uses it, and makes the schedule active.
+appId: io.github.montypythonii.irontrek.rn
+name: Routine and schedule editors
+---
+- runFlow: subflows/launch_fresh.yaml
+- tapOn:
+    id: "tab-Routines"
+- tapOn:
+    id: "newRoutineFab"
+- tapOn:
+    id: "saveAction"
+- assertVisible: "Give the routine a name."
+- tapOn:
+    id: "routineName"
+- inputText: "Quick Pump"
+- hideKeyboard
+- tapOn:
+    id: "addExercises"
+- tapOn:
+    id: "pickerSearch"
+- inputText: "curls"
+- tapOn:
+    id: "pick-Hammer Curls"
+- tapOn:
+    id: "pickerSearch"
+- eraseText: 10
+- inputText: "lateral"
+- tapOn:
+    id: "pick-Lateral Raises"
+- tapOn:
+    id: "pickerConfirm"
+- assertVisible:
+    id: "slot-1"
+- assertVisible:
+    id: "slot-2"
+- tapOn:
+    id: "addAlternative-1"
+- tapOn:
+    id: "pickerSearch"
+- inputText: "leg curl"
+- tapOn:
+    id: "pick-Leg Curl"
+- tapOn:
+    id: "pickerConfirm"
+- tapOn:
+    id: "saveAction"
+- scrollUntilVisible:
+    element:
+      id: "routineCard-Quick Pump"
+    direction: DOWN
+
+- tapOn:
+    id: "tab-Schedules"
+- tapOn:
+    id: "newScheduleFab"
+- tapOn:
+    id: "scheduleName"
+- inputText: "Pump Week"
+- hideKeyboard
+- scrollUntilVisible:
+    element:
+      id: "addRoutine-Wednesday"
+    direction: DOWN
+- tapOn:
+    id: "addRoutine-Wednesday"
+- tapOn:
+    id: "pickRoutine-Quick Pump"
+- assertVisible: "Quick Pump"
+- tapOn:
+    id: "saveAction"
+- assertVisible:
+    id: "scheduleCard-Pump Week"
+- assertVisible: "1/7 training days.*"

@@ -1,0 +1,111 @@
+import React, { useMemo, useState } from 'react';
+import { FlatList, StyleSheet, View } from 'react-native';
+import { Button, Checkbox, RadioButton, Text, TextInput, TouchableRipple } from 'react-native-paper';
+import * as Formatters from '../../domain/logic/Formatters';
+import { Exercise } from '../../domain/model/Exercise';
+import { BottomSheet } from '../components/BottomSheet';
+import { useAppTheme } from '../theme/AppTheme';
+import { AppIcons } from '../theme/Icons';
+
+interface ExercisePickerSheetProps
+{
+    title : string;
+    exercises : readonly Exercise[];
+    disabledIds : ReadonlySet<number>;
+    multiSelect : boolean;
+    onDismiss : () => void;
+    onConfirm : (ids : number[]) => void;
+    onCreateNew : () => void;
+}
+
+/*
+ * ExercisePickerSheet
+ * Bottom sheet for choosing exercises from the library. Multi-select adds several slots at once; single-select adds one option to an existing slot. Exercises already in the routine are disabled to prevent duplicates.
+ */
+export function ExercisePickerSheet({ title, exercises, disabledIds, multiSelect, onDismiss, onConfirm, onCreateNew } : ExercisePickerSheetProps) : React.JSX.Element
+{
+    const theme = useAppTheme();
+    const [query, setQuery] = useState<string>('');
+    const [selected, setSelected] = useState<number[]>([]);
+    const filtered = useMemo(() =>
+    {
+        const trimmed = query.trim().toLowerCase();
+        return trimmed.length === 0 ? exercises : exercises.filter((exercise) => exercise.name.toLowerCase().includes(trimmed));
+    }, [exercises, query]);
+
+    const toggle = (id : number) : void =>
+    {
+        if (!multiSelect)
+        {
+            setSelected([id]);
+            return;
+        }
+        setSelected((previous) => previous.includes(id) ? previous.filter((value) => value !== id) : [...previous, id]);
+    };
+
+    return (
+        <BottomSheet onDismiss={onDismiss} testID="exercisePicker">
+            <View style={styles.content}>
+                <Text variant="titleLarge">{title}</Text>
+                <TextInput
+                    mode="outlined"
+                    placeholder="Search"
+                    value={query}
+                    onChangeText={setQuery}
+                    left={<TextInput.Icon icon={AppIcons.search} />}
+                    style={styles.search}
+                    testID="pickerSearch"
+                />
+                {exercises.length === 0 ? (
+                    <Text variant="bodyMedium" style={[styles.emptyText, { color: theme.colors.onSurfaceVariant }]}>No exercises in your library yet.</Text>
+                ) : (
+                    <FlatList
+                        style={styles.list}
+                        data={filtered}
+                        keyExtractor={(exercise) => String(exercise.id)}
+                        keyboardShouldPersistTaps="handled"
+                        renderItem={({ item }) =>
+                        {
+                            const disabled = disabledIds.has(item.id);
+                            const checked = selected.includes(item.id);
+                            const status = checked ? 'checked' : 'unchecked';
+                            return (
+                                <TouchableRipple onPress={() => toggle(item.id)} disabled={disabled} testID={`pick-${item.name}`}>
+                                    <View style={styles.option}>
+                                        {multiSelect
+                                            ? <Checkbox.Android status={status} disabled={disabled} />
+                                            : <RadioButton.Android value={String(item.id)} status={status} disabled={disabled} />}
+                                        <View style={styles.optionText}>
+                                            <Text variant="bodyLarge" numberOfLines={1} style={{ color: disabled ? theme.colors.onSurfaceVariant : theme.colors.onSurface }}>{item.name}</Text>
+                                            <Text variant="bodySmall" style={{ color: theme.colors.onSurfaceVariant }}>{disabled ? 'Already in this routine' : Formatters.setsSummary(item)}</Text>
+                                        </View>
+                                    </View>
+                                </TouchableRipple>
+                            );
+                        }}
+                    />
+                )}
+                <View style={styles.actions}>
+                    <Button onPress={onCreateNew} testID="pickerNewExercise">New exercise</Button>
+                    <View style={styles.flex} />
+                    <Button onPress={onDismiss}>Cancel</Button>
+                    <Button mode="contained" onPress={() => onConfirm(selected)} disabled={selected.length === 0} style={styles.confirm} testID="pickerConfirm">
+                        {multiSelect && selected.length > 1 ? `Add ${selected.length}` : 'Add'}
+                    </Button>
+                </View>
+            </View>
+        </BottomSheet>
+    );
+}
+
+const styles = StyleSheet.create({
+    flex: { flex: 1 },
+    content: { paddingHorizontal: 20, paddingBottom: 24 },
+    search: { marginTop: 12, marginBottom: 8 },
+    emptyText: { paddingVertical: 24 },
+    list: { maxHeight: 420 },
+    option: { flexDirection: 'row', alignItems: 'center', paddingVertical: 6 },
+    optionText: { flex: 1, marginLeft: 8 },
+    actions: { flexDirection: 'row', alignItems: 'center', marginTop: 12 },
+    confirm: { marginLeft: 8 }
+});

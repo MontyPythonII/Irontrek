@@ -1,0 +1,77 @@
+# Creates, validates, edits, duplicates and deletes an exercise.
+appId: io.github.montypythonii.irontrek.rn
+name: Exercise editor and list
+---
+- runFlow: subflows/launch_fresh.yaml
+- tapOn:
+    id: "tab-Exercises"
+- tapOn:
+    id: "newExerciseFab"
+- assertVisible: "New exercise"
+
+# Saving without a name shows the original validation message.
+- tapOn:
+    id: "saveAction"
+- assertVisible: "Give the exercise a name."
+
+- tapOn:
+    id: "exerciseName"
+- inputText: "Goblet Squat"
+- hideKeyboard
+- scrollUntilVisible:
+    element:
+      id: "uniform-weight"
+    direction: DOWN
+- tapOn:
+    id: "uniform-value"
+- inputText: "10"
+- tapOn:
+    id: "uniform-weight"
+- inputText: "40"
+- hideKeyboard
+- tapOn:
+    id: "saveAction"
+
+- tapOn:
+    id: "exerciseSearch"
+- inputText: "goblet"
+- hideKeyboard
+- assertVisible:
+    id: "exerciseCard-Goblet Squat"
+- assertVisible: "3 sets"
+- assertVisible: "10 reps"
+- assertVisible: "40 lbs"
+
+# Edit the set count and confirm the summary updates.
+- tapOn:
+    id: "exerciseCard-Goblet Squat"
+- scrollUntilVisible:
+    element:
+      id: "setCount"
+    direction: DOWN
+- tapOn:
+    id: "setCount"
+- eraseText: 3
+- inputText: "5"
+- hideKeyboard
+- tapOn:
+    id: "saveAction"
+- assertVisible: "5 sets"
+
+- tapOn:
+    id: "exerciseMenu-Goblet Squat"
+- tapOn:
+    id: "menuDuplicate"
+- assertVisible:
+    id: "exerciseCard-Goblet Squat \\(copy\\)"
+
+- tapOn:
+    id: "exerciseMenu-Goblet Squat \\(copy\\)"
+- tapOn:
+    id: "menuDelete"
+- tapOn:
+    id: "confirmButton"
+- assertNotVisible:
+    id: "exerciseCard-Goblet Squat \\(copy\\)"
+- assertVisible:
+    id: "exerciseCard-Goblet Squat"

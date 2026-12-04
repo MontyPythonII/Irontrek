@@ -1,0 +1,137 @@
+import { DayState } from '../../domain/logic/DayStatus';
+import { Exercise, ExerciseSet, RepRange } from '../../domain/model/Exercise';
+import { LocalDate } from '../../domain/model/LocalDate';
+import { Routine, RoutineSlot } from '../../domain/model/Routine';
+import { ProgressEntry } from '../../domain/model/Tracking';
+import { CompletionStatus, DistanceUnit, ExerciseMetric, WeightUnit } from '../../domain/model/Units';
+import { buildDayRows, sectionDayState } from '../progress/DayDetailScreen';
+import { summaryFigures, totalTitle } from '../progress/ExerciseProgressScreen';
+import { DayDetailUiState, RoutineSection } from '../progress/ProgressViewModels';
+import { performedLabel, repRangeHint, timedDisplay, weightHelper } from '../workout/ActiveWorkoutScreen';
+import { ExerciseState, SetState } from '../workout/WorkoutModels';
+
+const today : LocalDate = LocalDate.of(2026, 10, 5);
+
+function exerciseState(exercise : Exercise, perSide : boolean = false) : ExerciseState
+{
+    return new ExerciseState({
+        exercise,
+        status: 'ACTIVE',
+        weightUnit: exercise.weightUnit,
+        distanceUnit: exercise.distanceUnit,
+        restSeconds: 0,
+        perSideEntry: perSide,
+        sets: exercise.sets.map((set) => new SetState({ defaultValue: set.value, defaultWeight: set.weight, note: set.note }))
+    });
+}
+
+describe('Active workout display helpers', () =>
+{
+    const bench = Exercise.uniform({ name: 'Bench', sets: 1, value: 5, weight: 135, barExercise: true }).copy({ id: 1 });
+    const curl = Exercise.uniform({ name: 'Curl', sets: 1, value: 10, weight: 30 }).copy({ id: 2 });
+    const plank = new Exercise({ id: 3, name: 'Plank', metric: ExerciseMetric.TIME, sets: [new ExerciseSet(45, 0)] });
+
+    it('labels performed sets with weight only when one was lifted', () =>
+    {
+        const lifted = exerciseState(curl);
+        expect(performedLabel(lifted, lifted.sets[0] as SetState)).toBe('10 × 30 lbs');
+        const held = exerciseState(plank);
+        expect(performedLabel(held, held.sets[0] as SetState)).toBe('45s');
+    });
+
+    it('suggests a rep range above the reps only for rep work that has one', () =>
+    {
+        expect(repRangeHint(exerciseState(curl.copy({ repRange: new RepRange(8, 12) })))).toBe('Suggested 8–12 reps');
+        expect(repRangeHint(exerciseState(curl.copy({ repRange: new RepRange(5, 5) })))).toBe('Suggested 5 reps');
+        expect(repRangeHint(exerciseState(curl))).toBeNull();
+        expect(repRangeHint(exerciseState(plank.copy({ repRange: new RepRange(8, 12) })))).toBeNull();
+    });
+
+    it('shows the other side of the bar maths for barbell lifts', () =>
+    {
+        const total = exerciseState(bench);
+        expect(weightHelper(total, total.sets[0] as SetState)).toBe('Per side 45');
+        expect(weightHelper(total, (total.sets[0] as SetState).copy({ weightText: '30' }))).toBe('Below bar weight');
+        const perSide = exerciseState(bench, true);
+        expect(weightHelper(perSide, (perSide.sets[0] as SetState).copy({ weightText: '25' }))).toBe('Total 95 lbs');
+        const plain = exerciseState(curl);
+        expect(weightHelper(plain, plain.sets[0] as SetState)).toBeNull();
+    });
+
+    it('describes the timed-set clock in each phase', () =>
+    {
+        const idle = new SetState({ defaultValue: 45, defaultWeight: 0, note: '' });
+        expect(timedDisplay(idle, 45, 0)).toEqual({ value: '0:45', caption: 'Tap to change', preparing: false, buttonLabel: 'Start' });
+        const preparing = idle.copy({ remainingSeconds: 45, endTimeMillis: 50_000, prepEndMillis: 3_000 });
+        expect(timedDisplay(preparing, 45, 1_200)).toMatchObject({ value: '2', caption: 'Get ready', preparing: true, buttonLabel: 'Pause' });
+        expect(timedDisplay(preparing, 45, 3_500).value).toBe('1');
+        const running = idle.copy({ remainingSeconds: 30, endTimeMillis: 50_000 });
+        expect(timedDisplay(running, 45, 0)).toMatchObject({ value: '0:30', caption: 'Running', buttonLabel: 'Pause' });
+        const paused = idle.copy({ remainingSeconds: 20 });
+        expect(timedDisplay(paused, 45, 0)).toMatchObject({ value: '0:20', caption: 'Paused · target 45s', buttonLabel: 'Resume' });
+    });
+});
+
+describe('Day detail helpers', () =>
+{
+    const squat = new Exercise({ id: 1, name: 'Squat' });
+    const lunge = new Exercise({ id: 2, name: 'Lunge' });
+    const legs = new Routine({ id: 10, name: 'Legs', slots: [new RoutineSlot([squat]), new RoutineSlot([lunge])] });
+    const logged = {
+        entry: new ProgressEntry({ id: 7, exerciseId: 1, routineId: 10, scheduleId: null, date: today, completedAt: 1, metric: ExerciseMetric.REPS, weightUnit: WeightUnit.LBS, distanceUnit: DistanceUnit.METERS, sets: [new ExerciseSet(5, 100)] }),
+        exerciseName: 'Squat'
+    };
+
+    function state(date : LocalDate, sections : RoutineSection[], inScheduleRange : boolean = true) : DayDetailUiState
+    {
+        return { loading: false, date, today, scheduleId: 1, inScheduleRange, sections, orphans: [] };
+    }
+
+    it('flattens sections into headers, labels and cards', () =>
+    {
+        const section : RoutineSection = { routine: legs, status: null, logged: [logged], notDone: [lunge], adHoc: false };
+        const rows = buildDayRows({ ...state(today, [section]), orphans: [logged] });
+        expect(rows.map((row) => row.kind === 'label' ? `label:${row.text}` : row.kind)).toEqual([
+            'header', 'label:Logged', 'logged', 'label:Not done yet', 'notDone', 'label:Also logged', 'logged'
+        ]);
+        const past = buildDayRows(state(today.minusDays(1), [section]));
+        expect(past.some((row) => row.kind === 'label' && row.text === 'Skipped')).toBe(true);
+    });
+
+    it('derives a status for routines without a completion', () =>
+    {
+        const open : RoutineSection = { routine: legs, status: null, logged: [], notDone: [], adHoc: false };
+        expect(sectionDayState(open, state(today.plusDays(1), [open]))).toBe(DayState.UPCOMING);
+        expect(sectionDayState(open, state(today.minusDays(1), [open]))).toBe(DayState.SKIPPED);
+        expect(sectionDayState(open, state(today.minusDays(1), [open], false))).toBe(DayState.NOT_DONE);
+        expect(sectionDayState(open, state(today, [open]))).toBe(DayState.NOT_DONE);
+        expect(sectionDayState({ ...open, status: CompletionStatus.PARTIAL }, state(today, [open]))).toBe(DayState.PARTIAL);
+    });
+});
+
+describe('Exercise progress summary', () =>
+{
+    function session(completedAt : number, sets : ExerciseSet[]) : ProgressEntry
+    {
+        return new ProgressEntry({ exerciseId: 1, routineId: null, scheduleId: null, date: today, completedAt, metric: ExerciseMetric.REPS, weightUnit: WeightUnit.LBS, distanceUnit: DistanceUnit.METERS, sets });
+    }
+
+    it('headlines the estimated one-rep max for weighted reps', () =>
+    {
+        const bench = new Exercise({ id: 1, name: 'Bench' });
+        const figures = summaryFigures(bench, [session(1, [new ExerciseSet(5, 200)]), session(2, [new ExerciseSet(10, 150)])], true);
+        expect(figures.headlineLabel).toBe('Estimated 1RM');
+        expect(figures.headlineValue).toBe('200 lbs');
+        expect(figures.recordLabel).toBe('PR 233.3 lbs');
+        expect(figures.showEpley).toBe(true);
+    });
+
+    it('falls back to the best set for unweighted work', () =>
+    {
+        const pushups = new Exercise({ id: 1, name: 'Push-ups' });
+        const figures = summaryFigures(pushups, [session(1, [new ExerciseSet(20, 0)]), session(2, [new ExerciseSet(15, 0)])], false);
+        expect(figures.headlineLabel).toBe('Best reps (latest)');
+        expect(figures.recordLabel).toBe('PR 20');
+        expect(totalTitle(ExerciseMetric.DISTANCE)).toBe('Total distance');
+    });
+});

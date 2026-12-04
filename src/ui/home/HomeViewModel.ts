@@ -1,0 +1,153 @@
+import { combineObservables, distinctObservable, mapObservable, Observable, switchMapObservable } from '../../data/Observable';
+import { WorkoutRepository } from '../../data/repository/WorkoutRepository';
+import { SettingsRepository } from '../../data/settings/SettingsRepository';
+import * as DayStatus from '../../domain/logic/DayStatus';
+import { LocalDate } from '../../domain/model/LocalDate';
+import { Routine } from '../../domain/model/Routine';
+import { Schedule } from '../../domain/model/Schedule';
+import { WorkoutCompletion } from '../../domain/model/Tracking';
+import { CompletionStatus } from '../../domain/model/Units';
+import { Disposable } from '../common/AppContext';
+
+/*
+ * TodayRoutine
+ * One of today's scheduled routines together with its recorded outcome and whether a paused session is waiting to be resumed.
+ */
+export interface TodayRoutine
+{
+    routine : Routine;
+    status : CompletionStatus | null;
+    inProgress : boolean;
+}
+
+/*
+ * UpcomingDay
+ * A future day in the current week with the routines planned for it.
+ */
+export interface UpcomingDay
+{
+    date : LocalDate;
+    routines : Routine[];
+}
+
+/*
+ * HomeUiState
+ * Everything the dashboard renders, derived reactively from the active schedule, today's completions, and settings.
+ */
+export interface HomeUiState
+{
+    loading : boolean;
+    schedule : Schedule | null;
+    today : LocalDate;
+    todayRoutines : TodayRoutine[];
+    extraCompletions : WorkoutCompletion[];
+    upcoming : UpcomingDay[];
+    allRoutines : Routine[];
+    dateOverridden : boolean;
+    showDescriptions : boolean;
+}
+
+export function initialHomeState() : HomeUiState
+{
+    return {
+        loading: true,
+        schedule: null,
+        today: LocalDate.now(),
+        todayRoutines: [],
+        extraCompletions: [],
+        upcoming: [],
+        allRoutines: [],
+        dateOverridden: false,
+        showDescriptions: true
+    };
+}
+
+interface HomeInputs
+{
+    today : LocalDate;
+    dateOverridden : boolean;
+    showDescriptions : boolean;
+}
+
+/*
+ * HomeViewModel
+ * Combines the active schedule, completions, sessions, and settings into the dashboard state. Everything is observed so the screen updates the moment a workout is submitted or the active schedule changes.
+ */
+export class HomeViewModel implements Disposable
+{
+    readonly uiState : Observable<HomeUiState>;
+
+    constructor(private readonly repository : WorkoutRepository, settings : SettingsRepository)
+    {
+        const inputs = distinctObservable(
+            mapObservable(settings.settings, (value) : HomeInputs => ({ today: value.effectiveDate, dateOverridden: value.dateOverride != null, showDescriptions: value.showDescriptions })),
+            (a, b) => a.today.equals(b.today) && a.dateOverridden === b.dateOverridden && a.showDescriptions === b.showDescriptions
+        );
+        this.uiState = switchMapObservable(inputs, (input) => this.observeDay(input));
+    }
+
+    dispose() : void
+    {
+    }
+
+    private observeDay(input : HomeInputs) : Observable<HomeUiState>
+    {
+        const { today } = input;
+        return combineObservables(
+            [
+                this.repository.observeActiveSchedule(),
+                this.repository.observeCompletionsForDate(today),
+                this.repository.observeSessionRoutineIds(today),
+                this.repository.observeRoutines()
+            ] as const,
+            (schedule, completions, sessionRoutineIds, routines) : HomeUiState =>
+            {
+                const scheduledToday = schedule?.routinesFor(today) ?? [];
+                const todayRoutines = scheduledToday.map((routine) : TodayRoutine => ({
+                    routine,
+                    status: DayStatus.statusFor(routine, completions),
+                    inProgress: sessionRoutineIds.has(routine.id)
+                }));
+                return {
+                    loading: false,
+                    schedule,
+                    today,
+                    todayRoutines,
+                    extraCompletions: unplannedCompletions(completions, scheduledToday),
+                    upcoming: buildUpcoming(schedule, today),
+                    allRoutines: routines,
+                    dateOverridden: input.dateOverridden,
+                    showDescriptions: input.showDescriptions
+                };
+            }
+        );
+    }
+}
+
+// Workouts logged today that were not on the plan (started from the quick-start list) still deserve a place on the dashboard.
+export function unplannedCompletions(completions : readonly WorkoutCompletion[], scheduledToday : readonly Routine[]) : WorkoutCompletion[]
+{
+    return completions.filter((completion) => !scheduledToday.some((routine) =>
+        (completion.routineId != null && completion.routineId === routine.id) ||
+        (completion.routineId == null && completion.routineName.toLowerCase() === routine.name.toLowerCase())));
+}
+
+// The next six days, keeping tomorrow even when it is a rest day so the strip always has an anchor.
+export function buildUpcoming(schedule : Schedule | null, today : LocalDate) : UpcomingDay[]
+{
+    if (schedule == null)
+    {
+        return [];
+    }
+    const days : UpcomingDay[] = [];
+    for (let offset = 1; offset <= 6; offset++)
+    {
+        const date = today.plusDays(offset);
+        const routines = schedule.routinesFor(date).filter((routine) => !routine.isEmpty);
+        if (routines.length > 0 || offset === 1)
+        {
+            days.push({ date, routines });
+        }
+    }
+    return days;
+}

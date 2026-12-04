@@ -1,0 +1,202 @@
+import { RouteProp, useRoute } from '@react-navigation/native';
+import React, { useEffect, useState } from 'react';
+import { ScrollView, StyleSheet, View } from 'react-native';
+import { Button, Chip, IconButton, RadioButton, Text, TextInput, TouchableRipple } from 'react-native-paper';
+import * as Formatters from '../../domain/logic/Formatters';
+import { MAX_SLOT_OPTIONS } from '../../domain/model/Routine';
+import { useAppContainer, useObservable, useViewModel } from '../common/AppContext';
+import { AppCard, EmptyState, IndexBadge, LoadingBox, SectionLabel } from '../components/Common';
+import { OverflowMenu } from '../components/OverflowMenu';
+import { ScreenScaffold } from '../components/ScreenScaffold';
+import { RootParamList, useAppNavigation } from '../navigation/Routes';
+import { useAppTheme } from '../theme/AppTheme';
+import { AppIcons } from '../theme/Icons';
+import { ExercisePickerSheet } from './ExercisePickerSheet';
+import { initialRoutineEditorState, RoutineEditorViewModel, SlotDraft, usedExerciseIds } from './RoutineEditorViewModel';
+
+// Why the exercise picker is open: to append new slots or to add an option to one slot.
+type PickerTarget = { kind : 'newSlots' } | { kind : 'alternative'; slotIndex : number };
+
+/*
+ * RoutineEditorScreen
+ * Create or edit a routine. Each slot card lists its exercise options; tapping one makes it the default, the × removes it, and "Add an alternative" adds a choice. Slots reorder with the arrows in their menu.
+ */
+export function RoutineEditorScreen() : React.JSX.Element
+{
+    const container = useAppContainer();
+    const navigation = useAppNavigation();
+    const route = useRoute<RouteProp<RootParamList, 'RoutineEditor'>>();
+    const viewModel = useViewModel(() => new RoutineEditorViewModel(container.repository, route.params?.routineId ?? 0));
+    const state = useObservable(viewModel.state, initialRoutineEditorState());
+    const theme = useAppTheme();
+    const [picker, setPicker] = useState<PickerTarget | null>(null);
+
+    useEffect(() =>
+    {
+        if (state.saved)
+        {
+            navigation.goBack();
+        }
+    }, [state.saved, navigation]);
+
+    const body = () : React.JSX.Element =>
+    {
+        if (state.loading)
+        {
+            return <LoadingBox />;
+        }
+        if (state.missing)
+        {
+            return <EmptyState icon={AppIcons.delete} title="Routine not found" subtitle="It may have been deleted." />;
+        }
+        return (
+            <ScrollView contentContainerStyle={styles.form} keyboardShouldPersistTaps="handled">
+                <TextInput mode="outlined" label="Routine name" value={state.name} onChangeText={(text) => viewModel.setName(text)} error={state.nameError} testID="routineName" />
+                <TextInput mode="outlined" label="Description (optional)" value={state.description} onChangeText={(text) => viewModel.setDescription(text)} multiline numberOfLines={2} style={styles.multiline} testID="routineDescription" />
+                <SectionLabel
+                    text="Exercises"
+                    trailing={<Button icon={AppIcons.add} compact onPress={() => setPicker({ kind: 'newSlots' })} testID="addExercises">Add</Button>}
+                />
+                {state.slots.length === 0 ? (
+                    <Text variant="bodyMedium" style={[styles.emptyHint, { color: theme.colors.onSurfaceVariant }]}>
+                        No exercises added yet. Add exercises, then give any of them alternatives so you can choose between, say, pull-ups and lat pulldowns on the day.
+                    </Text>
+                ) : null}
+                {state.slots.map((slot, slotIndex) => (
+                    <SlotCard
+                        key={`${slotIndex}-${slot.options.map((option) => option.id).join('.')}`}
+                        index={slotIndex}
+                        slot={slot}
+                        isFirst={slotIndex === 0}
+                        isLast={slotIndex === state.slots.length - 1}
+                        onSetPreferred={(option) => viewModel.setPreferred(slotIndex, option)}
+                        onRemoveOption={(option) => viewModel.removeOption(slotIndex, option)}
+                        onAddAlternative={() => setPicker({ kind: 'alternative', slotIndex })}
+                        onMoveUp={() => viewModel.moveSlot(slotIndex, slotIndex - 1)}
+                        onMoveDown={() => viewModel.moveSlot(slotIndex, slotIndex + 1)}
+                        onRemoveSlot={() => viewModel.removeSlot(slotIndex)}
+                    />
+                ))}
+                {state.errorMessage != null ? <Text variant="bodyMedium" style={{ color: theme.colors.error }} testID="errorMessage">{state.errorMessage}</Text> : null}
+                <Button mode="contained" onPress={() => viewModel.save()} disabled={state.saving} testID="saveButton">
+                    {state.isEdit ? 'Save changes' : 'Create routine'}
+                </Button>
+            </ScrollView>
+        );
+    };
+
+    return (
+        <ScreenScaffold
+            title={state.isEdit ? 'Edit routine' : 'New routine'}
+            onBack={() => navigation.goBack()}
+            actions={<Button onPress={() => viewModel.save()} disabled={state.loading || state.saving || state.missing} testID="saveAction">Save</Button>}
+            insetBottom
+            testID="routineEditor"
+        >
+            {body()}
+            {picker != null ? (
+                <ExercisePickerSheet
+                    title={picker.kind === 'newSlots' ? 'Add exercises' : 'Add an alternative'}
+                    exercises={state.availableExercises}
+                    disabledIds={usedExerciseIds(state)}
+                    multiSelect={picker.kind === 'newSlots'}
+                    onDismiss={() => setPicker(null)}
+                    onConfirm={(ids) =>
+                    {
+                        if (picker.kind === 'newSlots')
+                        {
+                            viewModel.addSlots(ids);
+                        }
+                        else if (ids[0] != null)
+                        {
+                            viewModel.addOption(picker.slotIndex, ids[0]);
+                        }
+                        setPicker(null);
+                    }}
+                    onCreateNew={() =>
+                    {
+                        setPicker(null);
+                        navigation.navigate('ExerciseEditor', {});
+                    }}
+                />
+            ) : null}
+        </ScreenScaffold>
+    );
+}
+
+interface SlotCardProps
+{
+    index : number;
+    slot : SlotDraft;
+    isFirst : boolean;
+    isLast : boolean;
+    onSetPreferred : (option : number) => void;
+    onRemoveOption : (option : number) => void;
+    onAddAlternative : () => void;
+    onMoveUp : () => void;
+    onMoveDown : () => void;
+    onRemoveSlot : () => void;
+}
+
+function SlotCard({ index, slot, isFirst, isLast, onSetPreferred, onRemoveOption, onAddAlternative, onMoveUp, onMoveDown, onRemoveSlot } : SlotCardProps) : React.JSX.Element
+{
+    const theme = useAppTheme();
+    const primary = slot.options[slot.preferredIndex] ?? slot.options[0];
+    const summary = primary == null ? '' : Formatters.setsSummary(primary);
+    return (
+        <AppCard testID={`slot-${index + 1}`}>
+            <View style={styles.row}>
+                <IndexBadge index={index + 1} />
+                <View style={[styles.flex, styles.titleBlock]}>
+                    <Text variant="titleMedium" numberOfLines={1}>{primary?.name ?? ''}</Text>
+                    <Text variant="bodySmall" numberOfLines={1} style={{ color: theme.colors.onSurfaceVariant }}>
+                        {slot.options.length > 1 ? `${summary} · ${slot.options.length} options` : summary}
+                    </Text>
+                </View>
+                <OverflowMenu
+                    accessibilityLabel="Slot actions"
+                    testID={`slotMenu-${index + 1}`}
+                    actions={[
+                        { label: 'Move up', icon: AppIcons.arrowUp, onPress: onMoveUp, enabled: !isFirst, testID: 'menuMoveUp' },
+                        { label: 'Move down', icon: AppIcons.arrowDown, onPress: onMoveDown, enabled: !isLast, testID: 'menuMoveDown' },
+                        { label: 'Remove', icon: AppIcons.delete, onPress: onRemoveSlot, destructive: true, testID: 'menuRemove' }
+                    ]}
+                />
+            </View>
+            {slot.options.length > 1 ? (
+                <View style={styles.choices}>
+                    <Text variant="labelMedium" style={[styles.choicesLabel, { color: theme.colors.onSurfaceVariant }]}>Choices · the default is pre-selected when the workout starts</Text>
+                    {slot.options.map((option, optionIndex) => (
+                        <TouchableRipple key={option.id} onPress={() => onSetPreferred(optionIndex)} testID={`choice-${option.name}`}>
+                            <View style={styles.row}>
+                                <RadioButton.Android value={String(option.id)} status={optionIndex === slot.preferredIndex ? 'checked' : 'unchecked'} onPress={() => onSetPreferred(optionIndex)} />
+                                <View style={styles.flex}>
+                                    <Text variant="bodyLarge" numberOfLines={1}>{option.name}</Text>
+                                    <Text variant="bodySmall" numberOfLines={1} style={{ color: theme.colors.onSurfaceVariant }}>{Formatters.setsSummary(option)}</Text>
+                                </View>
+                                <IconButton icon={AppIcons.close} iconColor={theme.colors.onSurfaceVariant} onPress={() => onRemoveOption(optionIndex)} accessibilityLabel={`Remove ${option.name}`} />
+                            </View>
+                        </TouchableRipple>
+                    ))}
+                </View>
+            ) : null}
+            {slot.options.length < MAX_SLOT_OPTIONS ? (
+                <Chip mode="outlined" icon={AppIcons.add} onPress={onAddAlternative} style={styles.addChip} testID={`addAlternative-${index + 1}`}>
+                    {slot.options.length > 1 ? 'Add another choice' : 'Add an alternative'}
+                </Chip>
+            ) : null}
+        </AppCard>
+    );
+}
+
+const styles = StyleSheet.create({
+    flex: { flex: 1 },
+    row: { flexDirection: 'row', alignItems: 'center' },
+    form: { paddingHorizontal: 16, paddingBottom: 32, gap: 12 },
+    multiline: { minHeight: 72 },
+    emptyHint: { paddingVertical: 12 },
+    titleBlock: { marginLeft: 12 },
+    choices: { marginTop: 10 },
+    choicesLabel: { marginBottom: 4 },
+    addChip: { alignSelf: 'flex-start', marginTop: 6 }
+});

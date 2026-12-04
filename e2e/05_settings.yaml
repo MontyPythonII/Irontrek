@@ -1,0 +1,49 @@
+# Theme switching, data actions with their confirmations, and reloading the sample plan.
+appId: io.github.montypythonii.irontrek.rn
+name: Settings and data management
+---
+- runFlow: subflows/launch_fresh.yaml
+- tapOn:
+    id: "settingsButton"
+- tapOn:
+    id: "theme-dark"
+- tapOn:
+    id: "theme-light"
+- tapOn:
+    id: "accent-Teal"
+- tapOn:
+    id: "accent-Silver"
+
+- scrollUntilVisible:
+    element:
+      id: "deleteAllRow"
+    direction: DOWN
+- tapOn:
+    id: "clearHistoryRow"
+- assertVisible: "Clear workout history?"
+- tapOn:
+    id: "confirmButton"
+- assertVisible: "All workout history cleared"
+
+- tapOn:
+    id: "deleteAllRow"
+- assertVisible: "Delete all data?"
+- tapOn:
+    id: "confirmButton"
+- assertVisible: "All data deleted"
+- back
+- assertVisible: "No active schedule"
+
+- tapOn:
+    id: "settingsButton"
+- scrollUntilVisible:
+    element:
+      id: "loadSampleRow"
+    direction: DOWN
+- tapOn:
+    id: "loadSampleRow"
+- tapOn:
+    id: "confirmButton"
+- assertVisible: "Sample plan added"
+- back
+- assertVisible: "Hypertrophy Block A"

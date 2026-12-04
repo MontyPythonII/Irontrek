@@ -1,0 +1,744 @@
+import { RouteProp, useRoute } from '@react-navigation/native';
+import { activateKeepAwakeAsync, deactivateKeepAwake } from 'expo-keep-awake';
+import React, { memo, useCallback, useEffect, useRef, useState } from 'react';
+import { Animated, PermissionsAndroid, Platform, Pressable, ScrollView, StyleSheet, View } from 'react-native';
+import { Button, Chip, Icon, IconButton, ProgressBar, Text, TouchableRipple } from 'react-native-paper';
+import * as Formatters from '../../domain/logic/Formatters';
+import { ExerciseMetric } from '../../domain/model/Units';
+import { NativeTimerHost, WorkoutCues, WorkoutNotifier } from '../../native/PlatformWorkout';
+import { useAppContainer, useObservable, useViewModel } from '../common/AppContext';
+import { AppCard, ChipRow, EmptyState, IndexBadge, LoadingBox } from '../components/Common';
+import { ConfirmDialog, DurationPickerDialog } from '../components/Dialogs';
+import { NumberField } from '../components/Forms';
+import { HeroSurface, useOnHero } from '../components/HeroSurface';
+import { AppBarTitle, ScreenScaffold } from '../components/ScreenScaffold';
+import { RootParamList, useAppNavigation } from '../navigation/Routes';
+import { withAlpha } from '../theme/ColorMath';
+import { useAppTheme } from '../theme/AppTheme';
+import { AppIcons } from '../theme/Icons';
+import { ActiveWorkoutController } from './ActiveWorkoutController';
+import { CueKind, ExerciseState, RestState, SetState, SlotState, WorkoutUiState } from './WorkoutModels';
+
+const KEEP_AWAKE_TAG = 'irontrek-workout';
+const PREP_REFRESH_MILLIS = 200;
+
+// What a completed set shows in its row: the value, plus the weight when one was lifted.
+export function performedLabel(entry : ExerciseState, set : SetState) : string
+{
+    const value = Formatters.metricValue(entry.exercise.metric, entry.resolveValue(set), entry.distanceUnit);
+    const weight = entry.resolveWeight(set);
+    return weight > 0 ? `${value} × ${Formatters.weight(weight, entry.weightUnit)}` : value;
+}
+
+// The note shown above a set's reps field. It is guidance only: nothing checks the logged reps against it.
+export function repRangeHint(entry : ExerciseState) : string | null
+{
+    const range = entry.exercise.suggestedRepRange;
+    return range == null ? null : `Suggested ${Formatters.repRange(range)}`;
+}
+
+// Barbell lifts can be typed as the total or as plates per side; whichever is typed, the helper shows the other so the bar maths is always visible.
+export function weightHelper(entry : ExerciseState, set : SetState) : string | null
+{
+    if (!entry.exercise.barExercise)
+    {
+        return null;
+    }
+    const unit = entry.weightUnit;
+    if (entry.entersPerSide)
+    {
+        return `Total ${Formatters.weight(entry.resolveWeight(set), unit)}`;
+    }
+    const typed = set.weightText.trim().length > 0 ? Number(set.weightText) : Number.NaN;
+    const weight = Number.isFinite(typed) ? typed : entry.hintWeight(set);
+    return weight >= unit.barWeight ? `Per side ${Formatters.number(unit.perSide(weight))}` : 'Below bar weight';
+}
+
+/*
+ * TimedDisplay
+ * What the timed-set clock shows: the prep count, the live countdown, a paused remainder, or the target waiting to start.
+ */
+export interface TimedDisplay
+{
+    value : string;
+    caption : string;
+    preparing : boolean;
+    buttonLabel : string;
+}
+
+export function timedDisplay(set : SetState, target : number, now : number) : TimedDisplay
+{
+    const prepRemaining = set.prepEndMillis != null ? Math.max(Math.ceil((set.prepEndMillis - now) / 1000), 1) : null;
+    const paused = set.remainingSeconds >= 1 && set.remainingSeconds < target;
+    const value = prepRemaining != null
+        ? String(prepRemaining)
+        : Formatters.clock(set.running || paused ? set.remainingSeconds : target);
+    let caption = 'Tap to change';
+    if (prepRemaining != null)
+    {
+        caption = 'Get ready';
+    }
+    else if (set.running)
+    {
+        caption = 'Running';
+    }
+    else if (paused)
+    {
+        caption = `Paused · target ${Formatters.duration(target)}`;
+    }
+    const buttonLabel = set.running ? 'Pause' : (paused ? 'Resume' : 'Start');
+    return { value, caption, preparing: prepRemaining != null, buttonLabel };
+}
+
+// Ticks a clock while active so the "get ready" count redraws even though the session state does not change during the prep buffer.
+function useNow(active : boolean) : number
+{
+    const [now, setNow] = useState<number>(() => Date.now());
+    useEffect(() =>
+    {
+        if (!active)
+        {
+            return undefined;
+        }
+        setNow(Date.now());
+        const timer = setInterval(() => setNow(Date.now()), PREP_REFRESH_MILLIS);
+        return () => clearInterval(timer);
+    }, [active]);
+    return now;
+}
+
+// Background timer alerts need the notification permission on Android 13+; asked once when a workout opens.
+function useNotificationPermissionPrompt() : void
+{
+    useEffect(() =>
+    {
+        if (Platform.OS !== 'android' || Number(Platform.Version) < 33)
+        {
+            return;
+        }
+        const permission = PermissionsAndroid.PERMISSIONS.POST_NOTIFICATIONS;
+        void PermissionsAndroid.check(permission).then((granted) => granted ? undefined : PermissionsAndroid.request(permission)).catch(() => undefined);
+    }, []);
+}
+
+function useKeepScreenOn(enabled : boolean) : void
+{
+    useEffect(() =>
+    {
+        if (!enabled)
+        {
+            return undefined;
+        }
+        void activateKeepAwakeAsync(KEEP_AWAKE_TAG).catch(() => undefined);
+        return () =>
+        {
+            void deactivateKeepAwake(KEEP_AWAKE_TAG).catch(() => undefined);
+        };
+    }, [enabled]);
+}
+
+/*
+ * ActiveWorkoutScreen
+ * The live workout. Each slot is a card that moves from pending to active to done. Slots with choices show their options as chips before any set is logged. Active cards list every set with inputs pre-filled from the exercise defaults, a per-set done and skip action, timed-set countdowns, and a rest timer chip.
+ */
+export function ActiveWorkoutScreen() : React.JSX.Element
+{
+    const container = useAppContainer();
+    const navigation = useAppNavigation();
+    const route = useRoute<RouteProp<RootParamList, 'Workout'>>();
+    const controller = useViewModel(() => new ActiveWorkoutController(
+        { repository: container.repository, settings: container.settings, cues: new WorkoutCues(), notifier: new WorkoutNotifier(), timerHost: new NativeTimerHost() },
+        route.params.routineId,
+        route.params.scheduleId ?? null
+    ));
+    const state = useObservable(controller.state, controller.current);
+    const [confirmFinish, setConfirmFinish] = useState<boolean>(false);
+    const [restDialogSlot, setRestDialogSlot] = useState<number | null>(null);
+    const [durationDialog, setDurationDialog] = useState<[number, number] | null>(null);
+
+    useNotificationPermissionPrompt();
+    useKeepScreenOn(state.keepScreenOn);
+
+    useEffect(() =>
+    {
+        if (state.finished)
+        {
+            navigation.goBack();
+        }
+    }, [state.finished, navigation]);
+
+    const onEditRest = useCallback((slotIndex : number) => setRestDialogSlot(slotIndex), []);
+    const onEditDuration = useCallback((slotIndex : number, setIndex : number) => setDurationDialog([slotIndex, setIndex]), []);
+
+    const finish = () : void =>
+    {
+        if (state.allResolved)
+        {
+            void controller.finishWorkout();
+        }
+        else
+        {
+            setConfirmFinish(true);
+        }
+    };
+
+    const titleContent = (
+        <AppBarTitle
+            title={state.routine?.name ?? 'Workout'}
+            subtitle={state.slots.length > 0 ? `${state.resolvedCount} of ${state.slots.length} exercises done` : null}
+        />
+    );
+
+    const bottomBar = state.loading || state.missing ? undefined : (
+        <View style={styles.bottomBar}>
+            {state.rest != null ? <RestChip rest={state.rest} onSkip={() => controller.skipRest()} /> : null}
+            <Button mode="contained" onPress={finish} style={styles.flex} testID="finishWorkout">
+                {state.allResolved ? 'Finish workout' : 'Finish early'}
+            </Button>
+        </View>
+    );
+
+    const body = () : React.JSX.Element =>
+    {
+        if (state.loading)
+        {
+            return <LoadingBox />;
+        }
+        if (state.missing)
+        {
+            return <EmptyState icon={AppIcons.timer} title="Nothing to train" subtitle="This routine has no exercises or was deleted." />;
+        }
+        return (
+            <View style={styles.flex}>
+                <ScrollView contentContainerStyle={styles.list} keyboardShouldPersistTaps="handled" testID="workoutList">
+                    {state.slots.map((slot, index) => (
+                        <SlotCard
+                            key={index}
+                            slotIndex={index}
+                            slot={slot}
+                            restRunningHere={state.rest?.slotIndex === index}
+                            showDescriptions={state.showDescriptions}
+                            controller={controller}
+                            onEditRest={onEditRest}
+                            onEditDuration={onEditDuration}
+                        />
+                    ))}
+                </ScrollView>
+                <CueOverlay cue={state.cue} onDismiss={() => controller.dismissCue()} />
+            </View>
+        );
+    };
+
+    return (
+        <ScreenScaffold titleContent={titleContent} onBack={() => navigation.goBack()} bottomBar={bottomBar} insetBottom testID="workoutScreen">
+            {state.slots.length > 0 ? <ProgressBar progress={state.resolvedCount / state.slots.length} testID="workoutProgress" /> : null}
+            {body()}
+
+            {confirmFinish ? (
+                <ConfirmDialog
+                    title="Finish early?"
+                    message="Sets you've already done are saved. Exercises you haven't started will be marked as skipped."
+                    confirmLabel="Finish"
+                    onConfirm={() =>
+                    {
+                        setConfirmFinish(false);
+                        void controller.finishWorkout();
+                    }}
+                    onDismiss={() => setConfirmFinish(false)}
+                />
+            ) : null}
+
+            {restDialogSlot != null ? (
+                <DurationPickerDialog
+                    title="Rest between sets"
+                    description="Starts automatically after each set. Clear to turn it off for this exercise."
+                    initialSeconds={activeEntry(state, restDialogSlot)?.restSeconds ?? 0}
+                    allowClear
+                    onConfirm={(seconds) =>
+                    {
+                        controller.setRestSeconds(restDialogSlot, seconds);
+                        setRestDialogSlot(null);
+                    }}
+                    onDismiss={() => setRestDialogSlot(null)}
+                />
+            ) : null}
+
+            {durationDialog != null ? (
+                <DurationPickerDialog
+                    title="Set duration"
+                    description="How long to hold or work for this set."
+                    initialSeconds={targetFor(state, durationDialog[0], durationDialog[1])}
+                    allowClear={false}
+                    onConfirm={(seconds) =>
+                    {
+                        controller.setTargetSeconds(durationDialog[0], durationDialog[1], seconds);
+                        setDurationDialog(null);
+                    }}
+                    onDismiss={() => setDurationDialog(null)}
+                />
+            ) : null}
+        </ScreenScaffold>
+    );
+}
+
+function activeEntry(state : WorkoutUiState, slotIndex : number) : ExerciseState | null
+{
+    const slot = state.slots[slotIndex];
+    return slot != null ? slot.active : null;
+}
+
+function targetFor(state : WorkoutUiState, slotIndex : number, setIndex : number) : number
+{
+    const entry = activeEntry(state, slotIndex);
+    const set = entry?.sets[setIndex];
+    return entry != null && set != null ? entry.targetSeconds(set) : 30;
+}
+
+interface SlotCardProps
+{
+    slotIndex : number;
+    slot : SlotState;
+    restRunningHere : boolean;
+    showDescriptions : boolean;
+    controller : ActiveWorkoutController;
+    onEditRest : (slotIndex : number) => void;
+    onEditDuration : (slotIndex : number, setIndex : number) => void;
+}
+
+// Memoised so a ticking countdown in one card does not redraw the others; slot states are immutable and only replaced when they change.
+const SlotCard = memo(function SlotCard(props : SlotCardProps) : React.JSX.Element
+{
+    const { slotIndex, slot, controller } = props;
+    const entry = slot.active;
+    switch (entry.status)
+    {
+        case 'PENDING':
+            return <PendingCard {...props} />;
+        case 'ACTIVE':
+            return <ActiveCard {...props} />;
+        case 'COMPLETED':
+            return <DoneCard slotIndex={slotIndex} entry={entry} onEdit={() => controller.reopenExercise(slotIndex)} />;
+        case 'SKIPPED':
+            return <SkippedCard slotIndex={slotIndex} entry={entry} onUndo={() => controller.undoSkip(slotIndex)} />;
+    }
+});
+
+function OptionChips({ slotIndex, slot, controller } : { slotIndex : number; slot : SlotState; controller : ActiveWorkoutController }) : React.JSX.Element | null
+{
+    const theme = useAppTheme();
+    if (!slot.hasAlternatives)
+    {
+        return null;
+    }
+    return (
+        <View style={styles.optionBlock}>
+            <View style={styles.inlineRow}>
+                <Icon source={AppIcons.swap} size={16} color={theme.colors.primary} />
+                <Text variant="labelMedium" style={[styles.choiceLabel, { color: theme.colors.primary }]}>Your choice</Text>
+            </View>
+            <ChipRow style={styles.chipsTop}>
+                {slot.options.map((option, index) => (
+                    <Chip
+                        key={`${option.id}-${index}`}
+                        mode="outlined"
+                        selected={index === slot.selectedIndex}
+                        showSelectedCheck={false}
+                        disabled={!(slot.canSwitch || index === slot.selectedIndex)}
+                        onPress={() => controller.selectOption(slotIndex, index)}
+                        testID={`slot${slotIndex + 1}-option-${option.name}`}
+                    >
+                        {option.name}
+                    </Chip>
+                ))}
+            </ChipRow>
+        </View>
+    );
+}
+
+function Description({ text, show } : { text : string; show : boolean }) : React.JSX.Element | null
+{
+    const theme = useAppTheme();
+    if (!show || text.trim().length === 0)
+    {
+        return null;
+    }
+    return <Text variant="bodySmall" numberOfLines={2} style={{ color: theme.colors.onSurfaceVariant }}>{text}</Text>;
+}
+
+function PendingCard({ slotIndex, slot, showDescriptions, controller } : SlotCardProps) : React.JSX.Element
+{
+    const theme = useAppTheme();
+    const exercise = slot.active.exercise;
+    const tag = `slot${slotIndex + 1}`;
+    return (
+        <AppCard testID={`${tag}-card`}>
+            <View style={styles.inlineRow}>
+                <IndexBadge index={slotIndex + 1} />
+                <View style={[styles.flex, styles.titleBlock]}>
+                    <Text variant="titleMedium" numberOfLines={2}>{exercise.name}</Text>
+                    <Text variant="bodySmall" style={{ color: theme.colors.onSurfaceVariant }}>{Formatters.setsSummary(exercise)}</Text>
+                    <Description text={exercise.description} show={showDescriptions} />
+                </View>
+            </View>
+            <OptionChips slotIndex={slotIndex} slot={slot} controller={controller} />
+            <View style={styles.actionRow}>
+                <Button mode="contained" icon={AppIcons.play} onPress={() => controller.beginExercise(slotIndex)} style={styles.flex} testID={`${tag}-start`}>Start</Button>
+                <Button mode="outlined" onPress={() => controller.skipExercise(slotIndex)} testID={`${tag}-skip`}>Skip</Button>
+            </View>
+        </AppCard>
+    );
+}
+
+function ActiveCard({ slotIndex, slot, showDescriptions, controller, onEditRest, onEditDuration } : SlotCardProps) : React.JSX.Element
+{
+    const theme = useAppTheme();
+    const entry = slot.active;
+    const exercise = entry.exercise;
+    const tag = `slot${slotIndex + 1}`;
+    return (
+        <AppCard borderColor={theme.colors.primary} containerColor={theme.colors.surfaceContainerLowest} testID={`${tag}-card`}>
+            <View style={styles.inlineRow}>
+                <IndexBadge index={slotIndex + 1} filled />
+                <View style={[styles.flex, styles.titleBlock]}>
+                    <Text variant="titleMedium" numberOfLines={2}>{exercise.name}</Text>
+                    <Description text={exercise.description} show={showDescriptions} />
+                </View>
+                <Chip mode="outlined" icon={AppIcons.timer} onPress={() => onEditRest(slotIndex)} testID={`${tag}-rest`}>
+                    {entry.restSeconds > 0 ? `Rest ${Formatters.restLabel(entry.restSeconds)}` : 'Set rest'}
+                </Chip>
+            </View>
+            {slot.hasAlternatives && slot.canSwitch ? <OptionChips slotIndex={slotIndex} slot={slot} controller={controller} /> : null}
+            <ChipRow style={styles.unitChips}>
+                <Chip mode="outlined" icon={AppIcons.swap} onPress={() => controller.toggleWeightUnit(slotIndex)} testID={`${tag}-unit`}>
+                    {`Switch to ${entry.weightUnit.other().label}`}
+                </Chip>
+                {exercise.metric === ExerciseMetric.DISTANCE ? (
+                    <Chip mode="outlined" icon={AppIcons.swap} onPress={() => controller.toggleDistanceUnit(slotIndex)} testID={`${tag}-distance`}>
+                        {`Switch to ${entry.distanceUnit.next().label}`}
+                    </Chip>
+                ) : null}
+                {exercise.barExercise ? (
+                    <Chip mode="outlined" selected={entry.perSideEntry} showSelectedCheck onPress={() => controller.togglePerSideEntry(slotIndex)} testID={`${tag}-perSide`}>
+                        Weight per side
+                    </Chip>
+                ) : null}
+            </ChipRow>
+            <View style={styles.sets}>
+                {entry.sets.map((set, setIndex) => (
+                    <SetRow
+                        key={setIndex}
+                        slotIndex={slotIndex}
+                        setIndex={setIndex}
+                        entry={entry}
+                        set={set}
+                        controller={controller}
+                        onEditDuration={() => onEditDuration(slotIndex, setIndex)}
+                    />
+                ))}
+            </View>
+            <View style={styles.completeRow}>
+                <Button
+                    mode="contained"
+                    icon={AppIcons.check}
+                    onPress={() => void controller.finalizeExercise(slotIndex)}
+                    disabled={!entry.allSetsResolved}
+                    style={styles.flex}
+                    testID={`${tag}-complete`}
+                >
+                    {entry.completedSetCount === 0 && entry.allSetsResolved ? 'Mark skipped' : 'Complete exercise'}
+                </Button>
+                <Button mode="outlined" onPress={() => controller.skipExercise(slotIndex)} testID={`${tag}-skip`}>Skip</Button>
+            </View>
+            {!entry.allSetsResolved ? (
+                <Text variant="bodySmall" style={[styles.hint, { color: theme.colors.onSurfaceVariant }]}>
+                    Mark every set done or skipped to complete the exercise.
+                </Text>
+            ) : null}
+        </AppCard>
+    );
+}
+
+interface SetRowProps
+{
+    slotIndex : number;
+    setIndex : number;
+    entry : ExerciseState;
+    set : SetState;
+    controller : ActiveWorkoutController;
+    onEditDuration : () => void;
+}
+
+function SetRow({ slotIndex, setIndex, entry, set, controller, onEditDuration } : SetRowProps) : React.JSX.Element
+{
+    const theme = useAppTheme();
+    const exercise = entry.exercise;
+    const tag = `s${slotIndex + 1}set${setIndex + 1}`;
+    const background = set.completed ? withAlpha(theme.colors.primaryContainer, 0.45) : theme.colors.surfaceContainerLow;
+    const repHint = repRangeHint(entry);
+
+    const status = () : React.JSX.Element =>
+    {
+        if (set.completed)
+        {
+            return (
+                <>
+                    <Icon source={AppIcons.checkCircle} size={18} color={theme.colors.primary} />
+                    <Text variant="bodyMedium" style={styles.performed} testID={`${tag}-performed`}>{performedLabel(entry, set)}</Text>
+                    <Button mode="text" compact onPress={() => controller.uncompleteSet(slotIndex, setIndex)} testID={`${tag}-edit`}>Edit</Button>
+                </>
+            );
+        }
+        if (set.skipped)
+        {
+            return (
+                <>
+                    <Text variant="bodyMedium" style={{ color: theme.colors.onSurfaceVariant }}>Skipped</Text>
+                    <Button mode="text" compact onPress={() => controller.unskipSet(slotIndex, setIndex)} testID={`${tag}-undo`}>Undo</Button>
+                </>
+            );
+        }
+        return (
+            <>
+                <IconButton icon={AppIcons.skipNext} iconColor={theme.colors.onSurfaceVariant} size={24} onPress={() => controller.skipSet(slotIndex, setIndex)} accessibilityLabel="Skip set" testID={`${tag}-skip`} style={styles.skipButton} />
+                <Button mode="contained-tonal" icon={AppIcons.check} onPress={() => controller.completeSet(slotIndex, setIndex)} testID={`${tag}-done`}>Done</Button>
+            </>
+        );
+    };
+
+    return (
+        <View style={[styles.setRow, { backgroundColor: background, borderRadius: theme.shapes.small }]} testID={`${tag}-row`}>
+            <View style={styles.inlineRow}>
+                <Text variant="titleSmall" style={{ color: theme.colors.primary }}>{`Set ${setIndex + 1}`}</Text>
+                {set.note.trim().length > 0
+                    ? <Text variant="bodySmall" numberOfLines={1} style={[styles.note, { color: theme.colors.tertiary }]}>{set.note}</Text>
+                    : null}
+                <View style={styles.flex} />
+                {status()}
+            </View>
+            {!set.completed && !set.skipped ? (
+                <View style={styles.inputs}>
+                    {exercise.metric === ExerciseMetric.TIME ? (
+                        <TimedSetControls slotIndex={slotIndex} setIndex={setIndex} entry={entry} set={set} controller={controller} onEditDuration={onEditDuration} />
+                    ) : (
+                        <>
+                            {repHint != null
+                                ? <Text variant="labelSmall" style={[styles.repHint, { color: theme.colors.onSurfaceVariant }]} testID={`${tag}-repRange`}>{repHint}</Text>
+                                : null}
+                            <View style={styles.fieldRow}>
+                                <NumberField
+                                    value={set.valueText}
+                                    placeholder={Formatters.number(entry.hintValue(set))}
+                                    allowDecimal={exercise.metric === ExerciseMetric.DISTANCE}
+                                    onValueChange={(text) => controller.setValueText(slotIndex, setIndex, text)}
+                                    suffix={Formatters.metricUnitLabel(exercise.metric, entry.distanceUnit)}
+                                    style={styles.flex}
+                                    dense
+                                    testID={`${tag}-value`}
+                                />
+                                <WeightField slotIndex={slotIndex} setIndex={setIndex} entry={entry} set={set} controller={controller} />
+                            </View>
+                        </>
+                    )}
+                </View>
+            ) : null}
+        </View>
+    );
+}
+
+function WeightField({ slotIndex, setIndex, entry, set, controller, fullWidth = false } : Omit<SetRowProps, 'onEditDuration'> & { fullWidth? : boolean }) : React.JSX.Element
+{
+    const unit = entry.weightUnit;
+    const perSide = entry.entersPerSide;
+    return (
+        <NumberField
+            value={set.weightText}
+            placeholder={Formatters.number(perSide ? entry.hintPerSide(set) : entry.hintWeight(set))}
+            helper={weightHelper(entry, set)}
+            allowDecimal
+            onValueChange={(text) => controller.setWeightText(slotIndex, setIndex, text)}
+            suffix={perSide ? `${unit.label}/side` : unit.label}
+            style={fullWidth ? styles.fullWidth : styles.flex}
+            dense
+            testID={`s${slotIndex + 1}set${setIndex + 1}-weight`}
+        />
+    );
+}
+
+function TimedSetControls({ slotIndex, setIndex, entry, set, controller, onEditDuration } : SetRowProps) : React.JSX.Element
+{
+    const theme = useAppTheme();
+    const now = useNow(set.prepEndMillis != null);
+    const target = entry.targetSeconds(set);
+    const display = timedDisplay(set, target, now);
+    const tag = `s${slotIndex + 1}set${setIndex + 1}`;
+    return (
+        <View>
+            <View style={styles.timedRow}>
+                <TouchableRipple
+                    onPress={onEditDuration}
+                    disabled={set.running}
+                    style={[styles.clock, { backgroundColor: theme.colors.surfaceContainerLowest, borderRadius: theme.shapes.small }]}
+                    borderless
+                    testID={`${tag}-clock`}
+                >
+                    <View style={styles.clockInner}>
+                        <Text variant="headlineMedium" style={{ color: display.preparing ? theme.colors.tertiary : theme.colors.onSurface }} testID={`${tag}-clockValue`}>{display.value}</Text>
+                        <Text variant="labelSmall" style={{ color: theme.colors.onSurfaceVariant }}>{display.caption}</Text>
+                    </View>
+                </TouchableRipple>
+                <Button
+                    mode="contained-tonal"
+                    icon={set.running ? AppIcons.pause : AppIcons.play}
+                    onPress={() => set.running ? controller.pauseCountdown(slotIndex, setIndex) : controller.startCountdown(slotIndex, setIndex)}
+                    testID={`${tag}-timer`}
+                >
+                    {display.buttonLabel}
+                </Button>
+            </View>
+            {entry.exercise.hasWeight || set.weightText.trim().length > 0 ? (
+                <View style={styles.timedWeight}>
+                    <WeightField slotIndex={slotIndex} setIndex={setIndex} entry={entry} set={set} controller={controller} fullWidth />
+                </View>
+            ) : null}
+        </View>
+    );
+}
+
+function DoneCard({ slotIndex, entry, onEdit } : { slotIndex : number; entry : ExerciseState; onEdit : () => void }) : React.JSX.Element
+{
+    const theme = useAppTheme();
+    const tag = `slot${slotIndex + 1}`;
+    return (
+        <AppCard containerColor={withAlpha(theme.colors.primaryContainer, 0.3)} borderColor={withAlpha(theme.colors.primary, 0.4)} testID={`${tag}-done`}>
+            <View style={styles.inlineRow}>
+                <View style={[styles.statusSquare, { backgroundColor: theme.colors.primary, borderRadius: theme.shapes.small }]}>
+                    <Icon source={AppIcons.check} size={20} color={theme.colors.onPrimary} />
+                </View>
+                <View style={[styles.flex, styles.titleBlock]}>
+                    <Text variant="titleMedium" numberOfLines={2}>{`${slotIndex + 1}. ${entry.exercise.name}`}</Text>
+                    <Text variant="bodySmall" style={{ color: theme.colors.onSurfaceVariant }}>
+                        {Formatters.performedSummary(entry.exercise.metric, entry.performed ?? [], entry.weightUnit, entry.distanceUnit)}
+                    </Text>
+                </View>
+                <Button mode="text" onPress={onEdit} testID={`${tag}-edit`}>Edit</Button>
+            </View>
+        </AppCard>
+    );
+}
+
+function SkippedCard({ slotIndex, entry, onUndo } : { slotIndex : number; entry : ExerciseState; onUndo : () => void }) : React.JSX.Element
+{
+    const theme = useAppTheme();
+    const tag = `slot${slotIndex + 1}`;
+    return (
+        <AppCard containerColor={theme.colors.surfaceContainerLow} testID={`${tag}-skipped`}>
+            <View style={styles.inlineRow}>
+                <View style={[styles.statusSquare, { backgroundColor: theme.colors.surfaceContainerHighest, borderRadius: theme.shapes.small }]}>
+                    <Icon source={AppIcons.skipNext} size={20} color={theme.colors.onSurfaceVariant} />
+                </View>
+                <View style={[styles.flex, styles.titleBlock]}>
+                    <Text variant="titleMedium" numberOfLines={2} style={{ color: theme.colors.onSurfaceVariant }}>{`${slotIndex + 1}. ${entry.exercise.name}`}</Text>
+                    <Text variant="bodySmall" style={{ color: theme.colors.onSurfaceVariant }}>Skipped</Text>
+                </View>
+                <Button mode="text" onPress={onUndo} testID={`${tag}-undo`}>Undo</Button>
+            </View>
+        </AppCard>
+    );
+}
+
+function RestChip({ rest, onSkip } : { rest : RestState; onSkip : () => void }) : React.JSX.Element
+{
+    const theme = useAppTheme();
+    return (
+        <View style={[styles.restChip, { backgroundColor: theme.colors.primary, borderRadius: theme.shapes.medium }]} testID="restChip">
+            <Icon source={AppIcons.timer} size={18} color={theme.colors.onPrimary} />
+            <Text variant="titleMedium" style={[styles.restText, { color: theme.colors.onPrimary }]} testID="restRemaining">{Formatters.clock(rest.remainingSeconds)}</Text>
+            <Pressable onPress={onSkip} accessibilityRole="button" accessibilityLabel="Skip rest" hitSlop={12} testID="skipRest">
+                <Icon source={AppIcons.close} size={20} color={theme.colors.onPrimary} />
+            </Pressable>
+        </View>
+    );
+}
+
+// Brief full-screen cue for timer events; it fades and scales in, and a tap dismisses it early.
+function CueOverlay({ cue, onDismiss } : { cue : CueKind | null; onDismiss : () => void }) : React.JSX.Element | null
+{
+    const onHero = useOnHero();
+    const progress = useRef(new Animated.Value(0)).current;
+    const [shown, setShown] = useState<CueKind | null>(cue);
+
+    useEffect(() =>
+    {
+        if (cue != null)
+        {
+            setShown(cue);
+            progress.setValue(0);
+            Animated.timing(progress, { toValue: 1, duration: 180, useNativeDriver: true }).start();
+            return;
+        }
+        Animated.timing(progress, { toValue: 0, duration: 150, useNativeDriver: true }).start(({ finished }) =>
+        {
+            if (finished)
+            {
+                setShown(null);
+            }
+        });
+    }, [cue, progress]);
+
+    if (shown == null)
+    {
+        return null;
+    }
+    const scale = progress.interpolate({ inputRange: [0, 1], outputRange: [0.9, 1] });
+    return (
+        <Animated.View style={[styles.cueLayer, { opacity: progress }]} pointerEvents={cue != null ? 'auto' : 'none'}>
+            <Pressable style={styles.cueScrim} onPress={onDismiss} accessibilityRole="button" accessibilityLabel="Dismiss" testID="cueOverlay">
+                <Animated.View style={{ transform: [{ scale }] }}>
+                    <HeroSurface style={styles.cueCard}>
+                        <View style={styles.cueContent}>
+                            <Icon source={AppIcons.bolt} size={56} color={onHero} />
+                            <Text variant="headlineMedium" style={[styles.cueHeadline, { color: onHero }]} testID="cueHeadline">{shown.headline.toUpperCase()}</Text>
+                            <Text variant="bodyLarge" style={{ color: withAlpha(onHero, 0.85) }}>{shown.subtitle}</Text>
+                        </View>
+                    </HeroSurface>
+                </Animated.View>
+            </Pressable>
+        </Animated.View>
+    );
+}
+
+const styles = StyleSheet.create({
+    flex: { flex: 1 },
+    fullWidth: { alignSelf: 'stretch' },
+    list: { paddingHorizontal: 16, paddingTop: 8, paddingBottom: 24, gap: 10 },
+    bottomBar: { flexDirection: 'row', alignItems: 'center', padding: 16, gap: 12 },
+    inlineRow: { flexDirection: 'row', alignItems: 'center' },
+    titleBlock: { marginLeft: 12 },
+    optionBlock: { marginTop: 10 },
+    choiceLabel: { marginLeft: 4 },
+    chipsTop: { marginTop: 4 },
+    actionRow: { flexDirection: 'row', gap: 8, marginTop: 10 },
+    unitChips: { marginTop: 8 },
+    sets: { marginTop: 8, gap: 8 },
+    completeRow: { flexDirection: 'row', gap: 8, marginTop: 12 },
+    hint: { paddingTop: 6 },
+    setRow: { paddingHorizontal: 12, paddingVertical: 10 },
+    note: { marginLeft: 8, flexShrink: 1 },
+    performed: { marginLeft: 6, fontWeight: '600' },
+    skipButton: { margin: 0 },
+    inputs: { marginTop: 6 },
+    repHint: { paddingLeft: 4, marginBottom: 2 },
+    fieldRow: { flexDirection: 'row', gap: 8, alignItems: 'flex-start' },
+    timedRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+    clock: { flex: 1 },
+    clockInner: { alignItems: 'center', paddingVertical: 8 },
+    timedWeight: { marginTop: 8 },
+    statusSquare: { padding: 8 },
+    restChip: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 12, paddingVertical: 8 },
+    restText: { marginLeft: 6, marginRight: 8 },
+    cueLayer: { position: 'absolute', top: 0, right: 0, bottom: 0, left: 0 },
+    cueScrim: { flex: 1, alignItems: 'center', justifyContent: 'center', backgroundColor: 'rgba(0, 0, 0, 0.45)' },
+    cueCard: { margin: 32, borderRadius: 28, paddingHorizontal: 16, paddingVertical: 12 },
+    cueContent: { alignItems: 'center' },
+    cueHeadline: { marginTop: 12, textAlign: 'center' }
+});

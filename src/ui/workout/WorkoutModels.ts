@@ -1,0 +1,500 @@
+import * as UnitConversion from '../../domain/logic/UnitConversion';
+import { parseDoubleOrNull, parseIntOrNull, roundToInt } from '../../domain/logic/NumberFormat';
+import { Exercise, ExerciseSet } from '../../domain/model/Exercise';
+import { LocalDate } from '../../domain/model/LocalDate';
+import { Routine } from '../../domain/model/Routine';
+import { DistanceUnit, ExerciseMetric, WeightUnit } from '../../domain/model/Units';
+import { JsonObject } from '../../data/share/JsonReader';
+
+// Lifecycle of one exercise inside a workout. The upper-case names are persisted in session payloads.
+export type ExerciseStatus = 'PENDING' | 'ACTIVE' | 'COMPLETED' | 'SKIPPED';
+
+const EXERCISE_STATUSES : readonly ExerciseStatus[] = ['PENDING', 'ACTIVE', 'COMPLETED', 'SKIPPED'];
+
+export interface SetStateFields
+{
+    defaultValue : number;
+    defaultWeight : number;
+    note : string;
+    valueText : string;
+    weightText : string;
+    completed : boolean;
+    skipped : boolean;
+    remainingSeconds : number;
+    endTimeMillis : number | null;
+    prepEndMillis : number | null;
+}
+
+/*
+ * SetState
+ * Live state of one set: the stored defaults it started from, what the user typed (in the exercise's current display units), whether it is done or skipped, and the countdown state for time-based sets.
+ */
+export class SetState implements SetStateFields
+{
+    readonly defaultValue : number;
+    readonly defaultWeight : number;
+    readonly note : string;
+    readonly valueText : string;
+    readonly weightText : string;
+    readonly completed : boolean;
+    readonly skipped : boolean;
+    readonly remainingSeconds : number;
+    readonly endTimeMillis : number | null;
+    readonly prepEndMillis : number | null;
+
+    constructor(init : Pick<SetStateFields, 'defaultValue' | 'defaultWeight' | 'note'> & Partial<SetStateFields>)
+    {
+        this.defaultValue = init.defaultValue;
+        this.defaultWeight = init.defaultWeight;
+        this.note = init.note;
+        this.valueText = init.valueText ?? '';
+        this.weightText = init.weightText ?? '';
+        this.completed = init.completed ?? false;
+        this.skipped = init.skipped ?? false;
+        this.remainingSeconds = init.remainingSeconds ?? 0;
+        this.endTimeMillis = init.endTimeMillis ?? null;
+        this.prepEndMillis = init.prepEndMillis ?? null;
+    }
+
+    copy(changes : Partial<SetStateFields>) : SetState
+    {
+        return new SetState({ ...this.fields(), ...changes });
+    }
+
+    fields() : SetStateFields
+    {
+        return {
+            defaultValue: this.defaultValue,
+            defaultWeight: this.defaultWeight,
+            note: this.note,
+            valueText: this.valueText,
+            weightText: this.weightText,
+            completed: this.completed,
+            skipped: this.skipped,
+            remainingSeconds: this.remainingSeconds,
+            endTimeMillis: this.endTimeMillis,
+            prepEndMillis: this.prepEndMillis
+        };
+    }
+
+    get resolved() : boolean
+    {
+        return this.completed || this.skipped;
+    }
+
+    get running() : boolean
+    {
+        return this.endTimeMillis != null;
+    }
+}
+
+export interface ExerciseStateFields
+{
+    exercise : Exercise;
+    status : ExerciseStatus;
+    weightUnit : WeightUnit;
+    distanceUnit : DistanceUnit;
+    restSeconds : number;
+    sets : readonly SetState[];
+    perSideEntry : boolean;
+    performed : readonly ExerciseSet[] | null;
+    progressEntryId : number | null;
+}
+
+/*
+ * ExerciseState
+ * One exercise option's progress through the workout, including the units it is currently displayed in (toggleable mid-workout), whether barbell loads are typed per side, the final recorded sets once done, and the id of the progress row they were saved under so completing can be undone.
+ */
+export class ExerciseState implements ExerciseStateFields
+{
+    readonly exercise : Exercise;
+    readonly status : ExerciseStatus;
+    readonly weightUnit : WeightUnit;
+    readonly distanceUnit : DistanceUnit;
+    readonly restSeconds : number;
+    readonly sets : readonly SetState[];
+    readonly perSideEntry : boolean;
+    readonly performed : readonly ExerciseSet[] | null;
+    readonly progressEntryId : number | null;
+
+    constructor(init : Omit<ExerciseStateFields, 'perSideEntry' | 'performed' | 'progressEntryId'> & Partial<ExerciseStateFields>)
+    {
+        this.exercise = init.exercise;
+        this.status = init.status;
+        this.weightUnit = init.weightUnit;
+        this.distanceUnit = init.distanceUnit;
+        this.restSeconds = init.restSeconds;
+        this.sets = init.sets;
+        this.perSideEntry = init.perSideEntry ?? false;
+        this.performed = init.performed ?? null;
+        this.progressEntryId = init.progressEntryId ?? null;
+    }
+
+    copy(changes : Partial<ExerciseStateFields>) : ExerciseState
+    {
+        return new ExerciseState({
+            exercise: this.exercise,
+            status: this.status,
+            weightUnit: this.weightUnit,
+            distanceUnit: this.distanceUnit,
+            restSeconds: this.restSeconds,
+            sets: this.sets,
+            perSideEntry: this.perSideEntry,
+            performed: this.performed,
+            progressEntryId: this.progressEntryId,
+            ...changes
+        });
+    }
+
+    get allSetsResolved() : boolean
+    {
+        return this.sets.every((set) => set.resolved);
+    }
+
+    get completedSetCount() : number
+    {
+        return this.sets.filter((set) => set.completed).length;
+    }
+
+    // Per-side entry only applies to barbell lifts; the flag is ignored for everything else.
+    get entersPerSide() : boolean
+    {
+        return this.perSideEntry && this.exercise.barExercise;
+    }
+
+    // Defaults converted into the current display units; shown as placeholders and used when the user types nothing.
+    hintValue(set : SetState) : number
+    {
+        if (this.exercise.metric !== ExerciseMetric.DISTANCE)
+        {
+            return set.defaultValue;
+        }
+        return UnitConversion.convertDistance(set.defaultValue, this.exercise.distanceUnit, this.distanceUnit);
+    }
+
+    hintWeight(set : SetState) : number
+    {
+        return UnitConversion.convertWeight(set.defaultWeight, this.exercise.weightUnit, this.weightUnit);
+    }
+
+    hintPerSide(set : SetState) : number
+    {
+        return this.weightUnit.perSide(this.hintWeight(set));
+    }
+
+    resolveValue(set : SetState) : number
+    {
+        const typed = parseDoubleOrNull(set.valueText.trim());
+        return typed != null && typed >= 0 ? typed : this.hintValue(set);
+    }
+
+    // Always the total load on the bar: typed per-side plates are expanded through the bar weight before snapping.
+    resolveWeight(set : SetState) : number
+    {
+        const typed = parseDoubleOrNull(set.weightText.trim());
+        let total : number;
+        if (typed == null || typed < 0)
+        {
+            total = this.hintWeight(set);
+        }
+        else if (this.entersPerSide)
+        {
+            total = this.weightUnit.totalFromPerSide(typed);
+        }
+        else
+        {
+            total = typed;
+        }
+        return UnitConversion.snapWeightToHalf(total);
+    }
+
+    // Target duration for a time-based set: the typed override or the stored default.
+    targetSeconds(set : SetState) : number
+    {
+        const typed = parseIntOrNull(set.valueText.trim());
+        return typed != null && typed > 0 ? typed : Math.max(roundToInt(set.defaultValue), 1);
+    }
+}
+
+/*
+ * SlotState
+ * A routine slot during the workout: its options, the option currently chosen, and the cached state of every option the user has visited so switching back loses nothing.
+ */
+export class SlotState
+{
+    constructor(readonly options : readonly Exercise[], readonly selectedIndex : number, readonly entries : ReadonlyMap<number, ExerciseState>)
+    {
+    }
+
+    copy(changes : { options? : readonly Exercise[]; selectedIndex? : number; entries? : ReadonlyMap<number, ExerciseState> }) : SlotState
+    {
+        return new SlotState(changes.options ?? this.options, changes.selectedIndex ?? this.selectedIndex, changes.entries ?? this.entries);
+    }
+
+    withEntry(index : number, entry : ExerciseState) : SlotState
+    {
+        const entries = new Map(this.entries);
+        entries.set(index, entry);
+        return this.copy({ entries });
+    }
+
+    get active() : ExerciseState
+    {
+        const entry = this.entries.get(this.selectedIndex);
+        if (entry == null)
+        {
+            throw new Error(`Slot has no state for option ${this.selectedIndex}`);
+        }
+        return entry;
+    }
+
+    get hasAlternatives() : boolean
+    {
+        return this.options.length > 1;
+    }
+
+    // Switching options is only sensible before any set has been logged on the current one.
+    get canSwitch() : boolean
+    {
+        const active = this.active;
+        return this.hasAlternatives && (active.status === 'PENDING' || (active.status === 'ACTIVE' && !active.sets.some((set) => set.resolved)));
+    }
+}
+
+// A running inter-set rest countdown, driven by a wall-clock end time so backgrounding never freezes it.
+export interface RestState
+{
+    readonly slotIndex : number;
+    readonly targetSeconds : number;
+    readonly endTimeMillis : number;
+    readonly remainingSeconds : number;
+}
+
+/*
+ * CueKind
+ * Brief full-screen cues shown for timer events.
+ */
+export class CueKind
+{
+    static readonly REST_DONE : CueKind = new CueKind('Ready', 'Rest complete');
+    static readonly GO : CueKind = new CueKind('Go!', 'Set started');
+    static readonly TIMED_SET_DONE : CueKind = new CueKind('Done', 'Set complete');
+
+    private constructor(readonly headline : string, readonly subtitle : string)
+    {
+    }
+}
+
+export interface WorkoutUiStateFields
+{
+    loading : boolean;
+    missing : boolean;
+    routine : Routine | null;
+    scheduleId : number | null;
+    date : LocalDate;
+    slots : readonly SlotState[];
+    rest : RestState | null;
+    cue : CueKind | null;
+    keepScreenOn : boolean;
+    showDescriptions : boolean;
+    finished : boolean;
+}
+
+/*
+ * WorkoutUiState
+ * Everything the active workout screen renders.
+ */
+export class WorkoutUiState implements WorkoutUiStateFields
+{
+    readonly loading : boolean;
+    readonly missing : boolean;
+    readonly routine : Routine | null;
+    readonly scheduleId : number | null;
+    readonly date : LocalDate;
+    readonly slots : readonly SlotState[];
+    readonly rest : RestState | null;
+    readonly cue : CueKind | null;
+    readonly keepScreenOn : boolean;
+    readonly showDescriptions : boolean;
+    readonly finished : boolean;
+
+    constructor(init : Partial<WorkoutUiStateFields> = {})
+    {
+        this.loading = init.loading ?? true;
+        this.missing = init.missing ?? false;
+        this.routine = init.routine ?? null;
+        this.scheduleId = init.scheduleId ?? null;
+        this.date = init.date ?? LocalDate.now();
+        this.slots = init.slots ?? [];
+        this.rest = init.rest ?? null;
+        this.cue = init.cue ?? null;
+        this.keepScreenOn = init.keepScreenOn ?? true;
+        this.showDescriptions = init.showDescriptions ?? true;
+        this.finished = init.finished ?? false;
+    }
+
+    copy(changes : Partial<WorkoutUiStateFields>) : WorkoutUiState
+    {
+        return new WorkoutUiState({
+            loading: this.loading,
+            missing: this.missing,
+            routine: this.routine,
+            scheduleId: this.scheduleId,
+            date: this.date,
+            slots: this.slots,
+            rest: this.rest,
+            cue: this.cue,
+            keepScreenOn: this.keepScreenOn,
+            showDescriptions: this.showDescriptions,
+            finished: this.finished,
+            ...changes
+        });
+    }
+
+    get resolvedCount() : number
+    {
+        return this.slots.filter((slot) => slot.active.status === 'COMPLETED' || slot.active.status === 'SKIPPED').length;
+    }
+
+    get completedCount() : number
+    {
+        return this.slots.filter((slot) => slot.active.status === 'COMPLETED').length;
+    }
+
+    get allResolved() : boolean
+    {
+        return this.slots.length > 0 && this.resolvedCount === this.slots.length;
+    }
+}
+
+/*
+ * Serialises the resumable part of a workout (choices, statuses, typed values, done flags, recorded sets) to JSON. Running timers are deliberately not persisted. The payload layout matches the original app's.
+ */
+export const SessionCodec =
+{
+    encode(routineId : number, slots : readonly SlotState[]) : string
+    {
+        return JSON.stringify({
+            routineId,
+            slots: slots.map((slot) =>
+            {
+                const entries : Record<string, unknown> = {};
+                for (const [index, entry] of slot.entries)
+                {
+                    entries[String(index)] = encodeEntry(entry);
+                }
+                return { selected: slot.selectedIndex, entries };
+            })
+        });
+    },
+
+    // Applies a saved payload on top of freshly built slots. Options are matched by exercise id so routine edits between sessions degrade gracefully.
+    apply(payload : string, slots : readonly SlotState[], buildEntry : (exercise : Exercise) => ExerciseState) : SlotState[]
+    {
+        let root : JsonObject;
+        try
+        {
+            root = JsonObject.parse(payload);
+        }
+        catch
+        {
+            return [...slots];
+        }
+        const slotArray = root.optJSONArray('slots');
+        if (slotArray == null)
+        {
+            return [...slots];
+        }
+        return slots.map((slot, slotIndex) =>
+        {
+            const saved = slotArray.optJSONObject(slotIndex);
+            if (saved == null)
+            {
+                return slot;
+            }
+            const entries = new Map(slot.entries);
+            const savedEntries = saved.optJSONObject('entries');
+            for (const key of savedEntries == null ? [] : savedEntries.keys())
+            {
+                const optionIndex = parseIntOrNull(key);
+                const option = optionIndex == null ? undefined : slot.options[optionIndex];
+                const entryJson = savedEntries?.optJSONObject(key);
+                if (optionIndex == null || option == null || entryJson == null || entryJson.optLong('exerciseId', -1) !== option.id)
+                {
+                    continue;
+                }
+                entries.set(optionIndex, decodeEntry(entryJson, buildEntry(option)));
+            }
+            const selected = Math.min(Math.max(saved.optInt('selected', slot.selectedIndex), 0), slot.options.length - 1);
+            if (!entries.has(selected))
+            {
+                entries.set(selected, buildEntry(slot.options[selected]));
+            }
+            return slot.copy({ selectedIndex: selected, entries });
+        });
+    }
+};
+
+function encodeEntry(entry : ExerciseState) : Record<string, unknown>
+{
+    const json : Record<string, unknown> = {
+        exerciseId: entry.exercise.id,
+        status: entry.status,
+        weightUnit: entry.weightUnit.storageKey,
+        distanceUnit: entry.distanceUnit.storageKey,
+        rest: entry.restSeconds,
+        perSide: entry.perSideEntry,
+        sets: entry.sets.map((set) => ({
+            value: set.valueText,
+            weight: set.weightText,
+            completed: set.completed,
+            skipped: set.skipped,
+            remaining: set.remainingSeconds
+        }))
+    };
+    if (entry.progressEntryId != null)
+    {
+        json.progressEntryId = entry.progressEntryId;
+    }
+    if (entry.performed != null)
+    {
+        json.performed = entry.performed.map((set) => ({ value: set.value, weight: set.weight, skipped: set.skipped }));
+    }
+    return json;
+}
+
+function decodeEntry(json : JsonObject, fresh : ExerciseState) : ExerciseState
+{
+    const savedSets = json.optJSONArray('sets');
+    const sets = fresh.sets.map((set, index) =>
+    {
+        const saved = savedSets?.optJSONObject(index);
+        if (saved == null)
+        {
+            return set;
+        }
+        return set.copy({
+            valueText: saved.optString('value', ''),
+            weightText: saved.optString('weight', ''),
+            completed: saved.optBoolean('completed', false),
+            skipped: saved.optBoolean('skipped', false),
+            remainingSeconds: saved.optInt('remaining', set.remainingSeconds)
+        });
+    });
+    const performedArray = json.optJSONArray('performed');
+    const performed = performedArray == null
+        ? null
+        : performedArray.objects().map((item) => new ExerciseSet(item.optDouble('value', 0), item.optDouble('weight', 0), '', item.optBoolean('skipped', false)));
+    const statusText = json.optString('status', 'PENDING');
+    const progressEntryId = json.has('progressEntryId') ? json.optLong('progressEntryId') : 0;
+    return fresh.copy({
+        status: EXERCISE_STATUSES.includes(statusText as ExerciseStatus) ? statusText as ExerciseStatus : 'PENDING',
+        weightUnit: WeightUnit.fromKey(json.optString('weightUnit', fresh.weightUnit.storageKey)),
+        distanceUnit: DistanceUnit.fromKey(json.optString('distanceUnit', fresh.distanceUnit.storageKey)),
+        restSeconds: json.optInt('rest', fresh.restSeconds),
+        perSideEntry: json.optBoolean('perSide', fresh.perSideEntry),
+        sets,
+        performed,
+        progressEntryId: progressEntryId > 0 ? progressEntryId : null
+    });
+}

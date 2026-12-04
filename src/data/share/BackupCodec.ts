@@ -1,14 +1,14 @@
-import { Exercise, ExerciseSet } from '../../domain/model/Exercise';
+import { Exercise } from '../../domain/model/Exercise';
 import { LocalDate } from '../../domain/model/LocalDate';
 import { MAX_SLOT_OPTIONS, Routine, RoutineSlot } from '../../domain/model/Routine';
 import { DAYS_PER_WEEK, Schedule } from '../../domain/model/Schedule';
 import { ProgressEntry, WorkoutCompletion } from '../../domain/model/Tracking';
-import { CompletionStatus, DistanceUnit, ExerciseMetric, WeightUnit } from '../../domain/model/Units';
+import { CompletionStatus } from '../../domain/model/Units';
 import { EMPTY_ARRAY, JsonArray, JsonObject } from './JsonReader';
-import { exerciseFromJson, exerciseToJson, parseOptionalDate } from './ShareCodec';
+import { exerciseFromJson, exerciseToJson, parseOptionalDate, progressBodyFromJson, progressBodyToJson } from './ShareCodec';
 
 /*
- * Serialises the whole database to readable JSON for backup files and reads it back. Routines and schedules reference exercises and routines by id rather than embedding copies, keeping files small and relationships exact. The format is identical to the original app's so backups move freely between the two.
+ * Serialises the whole database to readable JSON for backup files and reads it back. Routines and schedules reference exercises and routines by id rather than embedding copies, keeping files small and relationships exact. The format matches the original app's so backups move freely between the two; the optional uid fields this app adds keep shared plans linked across a restore and are ignored by the original.
  */
 
 const FORMAT_VERSION : number = 1;
@@ -80,12 +80,17 @@ export function decode(text : string, today : LocalDate = LocalDate.now()) : Bac
 
 function routineToJson(routine : Routine) : object
 {
-    return {
+    return withUid({
         id: routine.id,
         name: routine.name,
         description: routine.description,
         slots: routine.slots.map((slot) => ({ preferred: slot.safePreferredIndex, exerciseIds: slot.options.map((option) => option.id) }))
-    };
+    }, routine.syncId);
+}
+
+function withUid(json : Record<string, unknown>, syncId : string) : Record<string, unknown>
+{
+    return syncId.length > 0 ? { ...json, uid: syncId } : json;
 }
 
 function routineFromJson(json : JsonObject, exerciseById : ReadonlyMap<number, Exercise>) : Routine
@@ -111,19 +116,19 @@ function routineFromJson(json : JsonObject, exerciseById : ReadonlyMap<number, E
             return new RoutineSlot(options.slice(0, MAX_SLOT_OPTIONS), Math.min(Math.max(slotJson.optInt('preferred', 0), 0), limit));
         })
         .filter((slot) : slot is RoutineSlot => slot != null);
-    return new Routine({ id: json.optLong('id', 0), name: json.optString('name', 'Routine'), description: json.optString('description', ''), slots });
+    return new Routine({ id: json.optLong('id', 0), syncId: json.optString('uid', ''), name: json.optString('name', 'Routine'), description: json.optString('description', ''), slots });
 }
 
 function scheduleToJson(schedule : Schedule) : object
 {
-    return {
+    return withUid({
         id: schedule.id,
         name: schedule.name,
         isActive: schedule.isActive,
         startDate: schedule.startDate.toString(),
         endDate: schedule.endDate?.toString() ?? null,
         week: schedule.days.map((day) => day.map((routine) => routine.id))
-    };
+    }, schedule.syncId);
 }
 
 function scheduleFromJson(json : JsonObject, routineById : ReadonlyMap<number, Routine>, today : LocalDate) : Schedule
@@ -145,6 +150,7 @@ function scheduleFromJson(json : JsonObject, routineById : ReadonlyMap<number, R
     });
     return new Schedule({
         id: json.optLong('id', 0),
+        syncId: json.optString('uid', ''),
         name: json.optString('name', 'Schedule'),
         isActive: json.optBoolean('isActive', false),
         startDate: LocalDate.tryParse(json.optString('startDate')) ?? today,
@@ -184,37 +190,12 @@ function completionFromJson(json : JsonObject) : WorkoutCompletion | null
 
 function progressToJson(entry : ProgressEntry) : object
 {
-    return {
-        exerciseId: entry.exerciseId,
-        routineId: entry.routineId,
-        date: entry.date.toString(),
-        completedAt: entry.completedAt,
-        metric: entry.metric.storageKey,
-        weightUnit: entry.weightUnit.storageKey,
-        distanceUnit: entry.distanceUnit.storageKey,
-        sets: entry.sets.map((set) => ({ value: set.value, weight: set.weight, skipped: set.skipped }))
-    };
+    return { exerciseId: entry.exerciseId, routineId: entry.routineId, ...progressBodyToJson(entry) };
 }
 
 function progressFromJson(json : JsonObject) : ProgressEntry | null
 {
-    const date = LocalDate.tryParse(json.optString('date'));
-    if (date == null)
-    {
-        return null;
-    }
-    const sets = objectsOf(json.optJSONArray('sets')).map((set) => new ExerciseSet(set.optDouble('value', 0), set.optDouble('weight', 0), '', set.optBoolean('skipped', false)));
-    return new ProgressEntry({
-        exerciseId: json.optLong('exerciseId', 0),
-        routineId: json.isNull('routineId') ? null : json.optLong('routineId'),
-        scheduleId: null,
-        date,
-        completedAt: json.optLong('completedAt', 0),
-        metric: ExerciseMetric.fromKey(json.optString('metric')),
-        weightUnit: WeightUnit.fromKey(json.optString('weightUnit')),
-        distanceUnit: DistanceUnit.fromKey(json.optString('distanceUnit')),
-        sets
-    });
+    return progressBodyFromJson(json, json.optLong('exerciseId', 0), json.isNull('routineId') ? null : json.optLong('routineId'));
 }
 
 function objectsOf(array : JsonArray | null) : JsonObject[]

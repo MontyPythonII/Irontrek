@@ -2,7 +2,7 @@ import { RouteProp, useRoute } from '@react-navigation/native';
 import * as Clipboard from 'expo-clipboard';
 import React, { useEffect } from 'react';
 import { Platform, ScrollView, StyleSheet, View } from 'react-native';
-import { Button, Checkbox, HelperText, Text, TextInput, TouchableRipple } from 'react-native-paper';
+import { Button, Checkbox, HelperText, RadioButton, Text, TextInput, TouchableRipple } from 'react-native-paper';
 import { DayIndex } from '../../domain/model/Schedule';
 import { useAppContainer, useObservable, useViewModel } from '../common/AppContext';
 import { pickTextDocument } from '../common/Documents';
@@ -11,13 +11,14 @@ import { ScreenScaffold } from '../components/ScreenScaffold';
 import { RootParamList, useAppNavigation } from '../navigation/Routes';
 import { useAppTheme } from '../theme/AppTheme';
 import { AppIcons } from '../theme/Icons';
-import { ImportUiState, ImportViewModel, initialImportState } from './ImportViewModel';
+import * as Formatters from '../../domain/logic/Formatters';
+import { ImportUiState, ImportViewModel, initialImportState, sessionCount } from './ImportViewModel';
 
 const MONOSPACE = Platform.OS === 'ios' ? 'Menlo' : 'monospace';
 
 /*
  * ImportScreen
- * Paste, scan or open a share code, preview what it contains, and import it.
+ * Paste, scan or open a share code, preview what it contains, and import it, or update the copy this phone already holds of a shared schedule.
  */
 export function ImportScreen() : React.JSX.Element
 {
@@ -68,7 +69,7 @@ export function ImportScreen() : React.JSX.Element
         <ScreenScaffold title="Import" onBack={() => navigation.goBack()} insetBottom testID="importScreen">
             <ScrollView contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
                 <Text variant="bodyMedium" style={{ color: theme.colors.onSurfaceVariant }}>
-                    Paste a share code from another Iron Trek user. Everything in it is added as new exercises and routines, so your existing data is never changed.
+                    Paste a share code from another Iron Trek user. A new plan is added alongside yours. Scanning a schedule you already have updates your copy instead, keeping your own weights, reps and edits.
                 </Text>
                 <View>
                     <TextInput
@@ -93,8 +94,9 @@ export function ImportScreen() : React.JSX.Element
                     <>
                         <SectionLabel text="Preview" />
                         <Preview state={state} onToggleActivate={() => viewModel.setActivateSchedule(!state.activateSchedule)} />
+                        {state.linked != null ? <LinkedChoice state={state} onChoose={(update) => viewModel.setUpdateExisting(update)} /> : null}
                         <Button mode="contained" onPress={() => void viewModel.import()} disabled={state.importing || state.importedMessage != null} testID="importButton">
-                            {state.importedMessage != null ? 'Imported' : 'Import'}
+                            {importButtonLabel(state)}
                         </Button>
                     </>
                 ) : null}
@@ -106,6 +108,42 @@ export function ImportScreen() : React.JSX.Element
                 ) : null}
             </ScrollView>
         </ScreenScaffold>
+    );
+}
+
+function importButtonLabel(state : ImportUiState) : string
+{
+    const updating = state.linked != null && state.updateExisting;
+    if (state.importedMessage != null)
+    {
+        return updating ? 'Updated' : 'Imported';
+    }
+    return updating ? 'Update my copy' : 'Import';
+}
+
+// Offered only when the scanned schedule is one this phone already received, so a re-share from the same person lands on the existing copy by default.
+function LinkedChoice({ state, onChoose } : { state : ImportUiState; onChoose : (update : boolean) => void }) : React.JSX.Element
+{
+    const theme = useAppTheme();
+    const options : { update : boolean; title : string; detail : string; testID : string }[] = [
+        { update: true, title: 'Update my copy', detail: 'Adds new exercises and routines and applies the sender\'s plan changes. Your weights, reps, history and own edits stay as they are.', testID: 'importModeUpdate' },
+        { update: false, title: 'Import as a new copy', detail: 'Adds a separate schedule and leaves your current copy untouched.', testID: 'importModeCopy' }
+    ];
+    return (
+        <AppCard testID="linkedSchedule">
+            <Text variant="titleSmall">{`You already have "${state.linked?.name ?? ''}"`}</Text>
+            {options.map((option) => (
+                <TouchableRipple key={option.testID} onPress={() => onChoose(option.update)} style={styles.choiceRow} testID={option.testID}>
+                    <View style={styles.row}>
+                        <RadioButton.Android value={option.testID} status={state.updateExisting === option.update ? 'checked' : 'unchecked'} onPress={() => onChoose(option.update)} />
+                        <View style={styles.choiceText}>
+                            <Text variant="bodyLarge">{option.title}</Text>
+                            <Text variant="bodySmall" style={{ color: theme.colors.onSurfaceVariant }}>{option.detail}</Text>
+                        </View>
+                    </View>
+                </TouchableRipple>
+            ))}
+        </AppCard>
     );
 }
 
@@ -131,6 +169,8 @@ function Preview({ state, onToggleActivate } : { state : ImportUiState; onToggle
         );
     }
     const schedule = payload.schedule;
+    const sessions = sessionCount(payload);
+    const updating = state.linked != null && state.updateExisting;
     return (
         <AppCard testID="importPreview">
             <Text variant="titleMedium">{schedule.name}</Text>
@@ -140,12 +180,19 @@ function Preview({ state, onToggleActivate } : { state : ImportUiState; onToggle
                     <Text key={index} variant="bodyMedium">{`${DayIndex.shortNames[index]}: ${routines.length === 0 ? 'Rest' : routines.map((routine) => routine.name).join(', ')}`}</Text>
                 ))}
             </View>
-            <TouchableRipple onPress={onToggleActivate} style={styles.activateRow} testID="activateToggle">
-                <View style={styles.row}>
-                    <Checkbox.Android status={state.activateSchedule ? 'checked' : 'unchecked'} onPress={onToggleActivate} />
-                    <Text variant="bodyLarge">Make it my active schedule</Text>
-                </View>
-            </TouchableRipple>
+            {sessions > 0 ? (
+                <Text variant="bodySmall" style={[styles.historyLine, { color: theme.colors.onSurfaceVariant }]} testID="importHistory">
+                    {updating ? `Includes workout history (${Formatters.count(sessions, 'exercise log')}), which is not merged into an existing copy` : `Includes workout history (${Formatters.count(sessions, 'exercise log')})`}
+                </Text>
+            ) : null}
+            {updating ? null : (
+                <TouchableRipple onPress={onToggleActivate} style={styles.activateRow} testID="activateToggle">
+                    <View style={styles.row}>
+                        <Checkbox.Android status={state.activateSchedule ? 'checked' : 'unchecked'} onPress={onToggleActivate} />
+                        <Text variant="bodyLarge">Make it my active schedule</Text>
+                    </View>
+                </TouchableRipple>
+            )}
         </AppCard>
     );
 }
@@ -155,5 +202,8 @@ const styles = StyleSheet.create({
     codeField: { minHeight: 110, maxHeight: 200, fontSize: 12 },
     row: { flexDirection: 'row', alignItems: 'center' },
     previewLines: { marginTop: 8 },
-    activateRow: { marginTop: 8 }
+    activateRow: { marginTop: 8 },
+    historyLine: { marginTop: 8 },
+    choiceRow: { marginTop: 8, paddingVertical: 4 },
+    choiceText: { flex: 1, paddingRight: 8 }
 });

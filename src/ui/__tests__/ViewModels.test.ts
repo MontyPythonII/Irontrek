@@ -337,6 +337,75 @@ describe('Sharing', () =>
         const payload = ShareCodec.decode(state.code, today);
         expect(payload.kind).toBe('schedule');
     });
+
+    it('adds the sender\'s progress to a schedule code only when switched on', async () =>
+    {
+        const squat = await saveExercise('Squat');
+        const legs = await saveRoutine('Legs', [squat]);
+        const id = await env.repository.saveSchedule(new Schedule({ name: 'Plan', startDate: today, days: [[legs], [], [], [], [], [], []] }));
+        await env.repository.recordProgress(entry(squat.id, legs.id, 500, [new ExerciseSet(8, 100)]));
+        const historyIn = (code : string) : ShareCodec.SharedHistory | null =>
+        {
+            const payload = ShareCodec.decode(code, today);
+            return payload.kind === 'schedule' ? payload.history : null;
+        };
+
+        const share = new ShareViewModel(env.repository, 'schedule', id);
+        const plain = await until(() => share.current, (value) => !value.loading);
+        expect(plain.canIncludeProgress).toBe(true);
+        expect(plain.includeProgress).toBe(false);
+        expect(historyIn(plain.code)).toBeNull();
+
+        await share.setIncludeProgress(true);
+        expect(share.current.summary).toBe('1/7 training days · 1 routines · 1 exercise log');
+        expect(historyIn(share.current.code)?.progress).toHaveLength(1);
+        await share.setIncludeProgress(false);
+        expect(share.current.code).toBe(plain.code);
+
+        const routineShare = new ShareViewModel(env.repository, 'routine', legs.id);
+        expect((await until(() => routineShare.current, (value) => !value.loading)).canIncludeProgress).toBe(false);
+    });
+
+    it('updates the copy it already holds when a re-shared schedule is scanned', async () =>
+    {
+        const squat = Exercise.uniform({ name: 'Squat', sets: 3, value: 5, weight: 225 }).copy({ id: 1, syncId: '00000000000000a1' });
+        const legs = new Routine({ id: 1, syncId: '00000000000000b1', name: 'Legs', slots: [RoutineSlot.single(squat)] });
+        const plan = new Schedule({ id: 1, syncId: '00000000000000c1', name: 'Plan', startDate: today, days: [[legs], [], [], [], [], [], []] });
+        const scan = async (code : string) : Promise<ImportViewModel> =>
+        {
+            const importer = new ImportViewModel(env.repository, code, () => today);
+            await until(() => importer.current, (value) => value.payload != null);
+            return importer;
+        };
+
+        const first = await scan(ShareCodec.encodeSchedule(plan, { progress: [entry(1, 1, 500, [new ExerciseSet(5, 225)])], completions: [] }));
+        expect(first.current.linked).toBeNull();
+        await first.import();
+        expect(first.current.importedMessage).toBe('Imported schedule "Plan" with 1 exercise log');
+        expect(await env.repository.getAllProgress()).toHaveLength(1);
+
+        const curl = Exercise.uniform({ name: 'Curl', sets: 3, value: 10, weight: 30 }).copy({ syncId: '00000000000000a2' });
+        const arms = new Routine({ syncId: '00000000000000b2', name: 'Arms', slots: [RoutineSlot.single(curl)] });
+        const changed = ShareCodec.encodeSchedule(plan.copy({ days: plan.days.map((day, index) => index === 2 ? [arms] : day) }));
+        const update = await scan(changed);
+        expect(update.current.linked?.name).toBe('Plan');
+        expect(update.current.updateExisting).toBe(true);
+        await update.import();
+        expect(update.current.importedMessage).toBe('Updated "Plan": 1 exercise added, 1 routine added, weekly plan updated');
+        const schedules = await env.repository.getAllSchedules();
+        expect(schedules).toHaveLength(1);
+        expect(schedules[0].days[2].map((routine) => routine.name)).toEqual(['Arms']);
+
+        const again = await scan(changed);
+        await again.import();
+        expect(again.current.importedMessage).toBe('"Plan" is already up to date');
+
+        const copy = await scan(changed);
+        copy.setUpdateExisting(false);
+        await copy.import();
+        expect(copy.current.importedMessage).toBe('Imported schedule "Plan"');
+        expect(await env.repository.getAllSchedules()).toHaveLength(2);
+    });
 });
 
 describe('ScheduleListViewModel', () =>
@@ -484,7 +553,6 @@ describe('SettingsViewModel', () =>
         const messages : string[] = [];
         viewModel.messages.subscribe((message) => messages.push(message));
         await viewModel.perform({ kind: 'loadSample' });
-        expect(env.settings.current().sampleSeeded).toBe(true);
         const exercises = (await env.repository.getAllExercises()).length;
         const routines = (await env.repository.getAllRoutines()).length;
         expect(exercises).toBeGreaterThan(0);

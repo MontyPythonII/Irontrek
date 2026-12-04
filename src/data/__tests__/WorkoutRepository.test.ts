@@ -1,3 +1,4 @@
+import { isUpToDate } from '../../domain/logic/ScheduleSync';
 import { Exercise, ExerciseSet, RepRange } from '../../domain/model/Exercise';
 import { LocalDate } from '../../domain/model/LocalDate';
 import { Routine, RoutineSlot } from '../../domain/model/Routine';
@@ -9,7 +10,9 @@ import { createTestEnvironment, firstValue, flush, TestEnvironment } from '../..
 import { AppDatabase } from '../db/AppDatabase';
 import { CREATE_STATEMENTS, SCHEMA_VERSION } from '../db/Schema';
 import { WorkoutRepository } from '../repository/WorkoutRepository';
+import * as SampleData from '../sample/SampleData';
 import * as BackupCodec from '../share/BackupCodec';
+import * as ShareCodec from '../share/ShareCodec';
 import { runStartupTasks } from '../StartupTasks';
 
 const today : LocalDate = LocalDate.of(2026, 10, 4);
@@ -189,7 +192,7 @@ describe('WorkoutRepository routines and schedules', () =>
         const bench = Exercise.uniform({ name: 'Bench', sets: 3, value: 8, weight: 100 });
         const push = new Routine({ name: 'Push', slots: [RoutineSlot.single(bench)] });
         const pushCopy = new Routine({ name: 'Push', slots: [RoutineSlot.single(Exercise.uniform({ name: 'Bench', sets: 3, value: 8, weight: 100 }))] });
-        const id = await env.repository.importSchedule(new Schedule({ name: 'Shared', startDate: today, days: [[push], [pushCopy], [], [], [], [], []] }), true);
+        const id = await env.repository.importSchedule(new Schedule({ name: 'Shared', startDate: today, days: [[push], [pushCopy], [], [], [], [], []] }), { activate: true });
         const schedule = (await env.repository.getSchedule(id)) as Schedule;
         expect(schedule.isActive).toBe(true);
         expect(schedule.days[0][0].id).toBe(schedule.days[1][0].id);
@@ -299,7 +302,7 @@ describe('Backup and startup', () =>
 {
     it('round-trips the whole database through a backup file', async () =>
     {
-        await runStartupTasks(env.repository, env.settings, today);
+        await SampleData.seed(env.repository, true, today);
         const exercises = await env.repository.getAllExercises();
         const bench = exercises.find((exercise) => exercise.name === 'Barbell Bench Press') as Exercise;
         const routines = await env.repository.getAllRoutines();
@@ -355,45 +358,52 @@ describe('Backup and startup', () =>
         expect(empty.exercises).toHaveLength(0);
     });
 
-    it('seeds the sample plan once and only into an empty database', async () =>
+    it('leaves a fresh install empty', async () =>
     {
         await runStartupTasks(env.repository, env.settings, today);
-        expect(env.settings.current().sampleSeeded).toBe(true);
-        const active = (await env.repository.getActiveSchedule()) as Schedule;
-        expect(active.startDate.toString()).toBe('2026-10-04');
-        expect(active.activeDayCount).toBe(5);
-        expect((await env.repository.getAllRoutines()).length).toBe(5);
-        expect((await env.repository.getAllExercises()).length).toBe(25);
-        await env.repository.deleteEverything();
-        await runStartupTasks(env.repository, env.settings, today);
         expect(await env.repository.isEmpty()).toBe(true);
+        expect(await env.repository.getActiveSchedule()).toBeNull();
     });
 
-    it('skips seeding when data already exists', async () =>
+    it('adds the sample plan only when asked, alongside existing data', async () =>
     {
         await saveExercise('Mine');
         await runStartupTasks(env.repository, env.settings, today);
         expect(await env.repository.getAllExercises()).toHaveLength(1);
-        expect(env.settings.current().sampleSeeded).toBe(true);
+        await SampleData.seed(env.repository, true, today);
+        const active = (await env.repository.getActiveSchedule()) as Schedule;
+        expect(active.startDate.toString()).toBe('2026-10-04');
+        expect(active.activeDayCount).toBe(5);
+        expect((await env.repository.getAllRoutines()).length).toBe(5);
+        expect((await env.repository.getAllExercises()).length).toBe(26);
     });
 });
 
 describe('Schema migration', () =>
 {
-    // The exercises table exactly as schema version 1 created it, before rep ranges existed.
-    const V1_EXERCISES : string = 'CREATE TABLE IF NOT EXISTS `exercises` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `name` TEXT NOT NULL, `description` TEXT NOT NULL, `metric` TEXT NOT NULL, `uniformSets` INTEGER NOT NULL, `barExercise` INTEGER NOT NULL, `weightUnit` TEXT NOT NULL, `distanceUnit` TEXT NOT NULL, `restSeconds` INTEGER NOT NULL, `createdAt` INTEGER NOT NULL)';
+    // Schema version 1 as Room created it: today's tables without the columns later migrations added.
+    function versionOneStatement(statement : string) : string
+    {
+        return statement.replace(/, `(repRangeMin|repRangeMax|syncId|syncBase)` [A-Z]+/g, '');
+    }
 
     async function createVersionOneDatabase(executor : NodeSqlExecutor) : Promise<void>
     {
         for (const statement of CREATE_STATEMENTS)
         {
-            await executor.exec(statement.startsWith('CREATE TABLE IF NOT EXISTS `exercises`') ? V1_EXERCISES : statement);
+            await executor.exec(versionOneStatement(statement));
         }
         await executor.run(
             'INSERT INTO exercises (name, description, metric, uniformSets, barExercise, weightUnit, distanceUnit, restSeconds, createdAt) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
             ['Squat', 'Low bar', 'reps', 1, 1, 'lbs', 'm', 90, 1]
         );
         await executor.run('INSERT INTO exercise_sets (exerciseId, setNumber, value, weight, note) VALUES (1, 0, 5, 225, ?)', ['top']);
+        await executor.run(
+            'INSERT INTO exercises (name, description, metric, uniformSets, barExercise, weightUnit, distanceUnit, restSeconds, createdAt) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            ['Deadlift', '', 'reps', 1, 1, 'lbs', 'm', 120, 2]
+        );
+        await executor.run('INSERT INTO routines (name, description, createdAt) VALUES (?, ?, ?)', ['Legs', '', 3]);
+        await executor.run('INSERT INTO schedules (name, isActive, startDate, endDate, createdAt) VALUES (?, ?, ?, ?, ?)', ['Plan', 1, '2026-10-01', null, 4]);
         await executor.exec('PRAGMA user_version = 1');
     }
 
@@ -404,7 +414,7 @@ describe('Schema migration', () =>
         {
             await createVersionOneDatabase(executor);
             const repository = new WorkoutRepository(await AppDatabase.open(executor));
-            const [squat] = await repository.getAllExercises();
+            const squat = (await repository.getAllExercises()).find((exercise) => exercise.name === 'Squat') as Exercise;
             expect(squat.name).toBe('Squat');
             expect(squat.restSeconds).toBe(90);
             expect(squat.sets).toEqual([new ExerciseSet(5, 225, 'top')]);
@@ -419,10 +429,158 @@ describe('Schema migration', () =>
         }
     });
 
+    it('gives every existing exercise, routine and schedule its own sync id when upgrading', async () =>
+    {
+        const executor = new NodeSqlExecutor();
+        try
+        {
+            await createVersionOneDatabase(executor);
+            const repository = new WorkoutRepository(await AppDatabase.open(executor));
+            const ids = [
+                ...(await repository.getAllExercises()).map((exercise) => exercise.syncId),
+                ...(await repository.getAllRoutines()).map((routine) => routine.syncId),
+                ...(await repository.getAllSchedules()).map((schedule) => schedule.syncId)
+            ];
+            expect(ids).toHaveLength(4);
+            ids.forEach((id) => expect(id).toMatch(/^[0-9a-f]{16}$/));
+            expect(new Set(ids).size).toBe(4);
+        }
+        finally
+        {
+            executor.close();
+        }
+    });
+
     it('reopens a current database without replaying migrations', async () =>
     {
         await env.repository.saveExercise(Exercise.uniform({ name: 'Curl', sets: 1, value: 10, weight: 30, repRange: new RepRange(8, 12) }));
         const reopened = new WorkoutRepository(await AppDatabase.open(env.executor));
         expect((await reopened.getAllExercises())[0].repRange).toEqual(new RepRange(8, 12));
+    });
+});
+
+describe('Shared schedule sync', () =>
+{
+    // The global environment is the sender; this one is the friend who receives the plan.
+    let recipient : TestEnvironment;
+
+    beforeEach(async () =>
+    {
+        recipient = await createTestEnvironment();
+    });
+
+    afterEach(() =>
+    {
+        recipient.executor.close();
+    });
+
+    // Push (Bench, Row) on day 0 and Back (Row) on day 3, so Row is shared by two routines.
+    async function buildSenderPlan() : Promise<Schedule>
+    {
+        const bench = await saveExercise('Bench', 100);
+        const row = await saveExercise('Row', 80);
+        const push = await saveRoutine('Push', [bench], [row]);
+        const back = await saveRoutine('Back', [row]);
+        const id = await env.repository.saveSchedule(new Schedule({ name: 'Plan', isActive: true, startDate: today, days: [[push], [], [], [back], [], [], []] }));
+        return (await env.repository.getSchedule(id)) as Schedule;
+    }
+
+    async function senderCode(planId : number, withHistory : boolean = false) : Promise<string>
+    {
+        const plan = (await env.repository.getSchedule(planId)) as Schedule;
+        return ShareCodec.encodeSchedule(plan, withHistory ? await env.repository.getScheduleHistory(plan) : null);
+    }
+
+    function decodeSchedule(code : string) : Extract<ShareCodec.SharePayload, { kind : 'schedule' }>
+    {
+        const payload = ShareCodec.decode(code, today);
+        if (payload.kind !== 'schedule')
+        {
+            throw new Error('Expected a schedule payload');
+        }
+        return payload;
+    }
+
+    it('assigns a sync id on insert and keeps it through edits that do not carry one', async () =>
+    {
+        const bench = (await env.repository.getExercise((await saveExercise('Bench')).id)) as Exercise;
+        expect(bench.syncId).toMatch(/^[0-9a-f]{16}$/);
+        await env.repository.saveExercise(bench.copy({ syncId: '', name: 'Bench 2' }));
+        expect(((await env.repository.getExercise(bench.id)) as Exercise).syncId).toBe(bench.syncId);
+        expect(((await env.repository.getExercise((await saveExercise('Row')).id)) as Exercise).syncId).not.toBe(bench.syncId);
+    });
+
+    it('imports a plan with its history, then updates it without overwriting the recipient', async () =>
+    {
+        const plan = await buildSenderPlan();
+        const push = plan.days[0][0];
+        const senderBench = push.slots[0].primary;
+        const senderRow = push.slots[1].primary;
+        await env.repository.recordProgress(progress(senderBench.id, 1000, [new ExerciseSet(8, 100)]).copy({ routineId: push.id, scheduleId: plan.id }));
+        await env.repository.recordCompletion(today, plan.id, push.id, 'Push', CompletionStatus.COMPLETED);
+
+        const first = decodeSchedule(await senderCode(plan.id, true));
+        const importedId = await recipient.repository.importSchedule(first.schedule, { activate: true, history: first.history });
+        const imported = (await recipient.repository.getSchedule(importedId)) as Schedule;
+        expect(imported.syncId).toBe(plan.syncId);
+        expect(await recipient.repository.getAllExercises()).toHaveLength(2);
+        const recipientPush = imported.days[0][0];
+        const recipientBench = recipientPush.slots[0].primary;
+        const recipientRow = recipientPush.slots[1].primary;
+        expect(imported.days[3][0].slots[0].primary.id).toBe(recipientRow.id);
+        const [logged] = await recipient.repository.getAllProgress();
+        expect(logged).toMatchObject({ exerciseId: recipientBench.id, routineId: recipientPush.id, scheduleId: importedId, completedAt: 1000 });
+        const [completion] = await recipient.repository.getCompletionsForDate(today);
+        expect(completion).toMatchObject({ routineId: recipientPush.id, scheduleId: importedId, status: CompletionStatus.COMPLETED });
+
+        // The recipient trains (post-workout defaults raise the weights) and renames an exercise.
+        const trained = [new ExerciseSet(8, 120), new ExerciseSet(8, 120), new ExerciseSet(8, 120)];
+        await recipient.repository.saveExercise(recipientBench.copy({ sets: trained }));
+        await recipient.repository.saveExercise(recipientRow.copy({ name: 'My Row' }));
+
+        // The sender lengthens rest and adds a set to Bench, adds Fly to Push, and adds an Arms day.
+        await env.repository.saveExercise(senderBench.copy({ restSeconds: 120, sets: Array.from({ length: 4 }, () => new ExerciseSet(8, 110)) }));
+        const fly = await saveExercise('Fly', 30);
+        const curl = await saveExercise('Curl', 25);
+        const benchNow = (await env.repository.getExercise(senderBench.id)) as Exercise;
+        await env.repository.saveRoutine(push.copy({ slots: [RoutineSlot.single(benchNow), RoutineSlot.single(fly), RoutineSlot.single(senderRow)] }));
+        const arms = await saveRoutine('Arms', [curl], [senderRow]);
+        const current = (await env.repository.getSchedule(plan.id)) as Schedule;
+        await env.repository.saveSchedule(current.copy({ days: current.days.map((day, index) => index === 2 ? [arms] : day) }));
+
+        const second = decodeSchedule(await senderCode(plan.id));
+        expect(second.history).toBeNull();
+        expect((await recipient.repository.findScheduleBySyncId(second.schedule.syncId))?.id).toBe(importedId);
+        const summary = await recipient.repository.updateSharedSchedule(importedId, second.schedule);
+        expect(summary).toEqual({ exercisesChanged: 1, exercisesAdded: 2, routinesChanged: 1, routinesAdded: 1, assignmentsAdded: 1, detailsChanged: false });
+
+        const updated = (await recipient.repository.getSchedule(importedId)) as Schedule;
+        expect(updated.isActive).toBe(true);
+        const updatedPush = updated.days[0][0];
+        expect(updatedPush.slots.map((slot) => slot.primary.name)).toEqual(['Bench', 'Fly', 'My Row']);
+        expect(updatedPush.slots[0].primary.restSeconds).toBe(120);
+        expect(updatedPush.slots[0].primary.sets).toEqual([...trained, new ExerciseSet(8, 120)]);
+        const updatedArms = updated.days[2][0];
+        expect(updatedArms.slots.map((slot) => slot.primary.name)).toEqual(['Curl', 'My Row']);
+        expect(updatedArms.slots[1].primary.id).toBe(recipientRow.id);
+        expect(await recipient.repository.getAllExercises()).toHaveLength(4);
+        expect(await recipient.repository.getAllProgress()).toHaveLength(1);
+
+        expect(isUpToDate(await recipient.repository.updateSharedSchedule(importedId, second.schedule))).toBe(true);
+    });
+
+    it('imports a separate copy with fresh sync ids, leaving updates aimed at the linked one', async () =>
+    {
+        const plan = await buildSenderPlan();
+        const shared = decodeSchedule(await senderCode(plan.id));
+        const linkedId = await recipient.repository.importSchedule(shared.schedule, { activate: true });
+        const copyId = await recipient.repository.importSchedule(shared.schedule, { activate: false, linked: false });
+        const copy = (await recipient.repository.getSchedule(copyId)) as Schedule;
+        expect(copy.syncId).toMatch(/^[0-9a-f]{16}$/);
+        expect(copy.syncId).not.toBe(plan.syncId);
+        expect(copy.days[0][0].syncId).not.toBe(plan.days[0][0].syncId);
+        expect(copy.days[0][0].slots[0].primary.syncId).not.toBe(plan.days[0][0].slots[0].primary.syncId);
+        expect((await recipient.repository.findScheduleBySyncId(plan.syncId))?.id).toBe(linkedId);
+        expect(await recipient.repository.getAllExercises()).toHaveLength(4);
     });
 });

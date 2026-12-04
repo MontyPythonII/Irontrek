@@ -45,8 +45,9 @@ export class ScheduleListViewModel implements Disposable
         return this.repository.deleteSchedule(schedule.id, deleteUnusedContent);
     }
 
+    // A copy gets its own sync id so scanning the sender's next share updates the original, never the copy.
     async duplicate(schedule : Schedule) : Promise<void>
     {
-        await this.repository.saveSchedule(schedule.copy({ id: 0, isActive: false, name: `${schedule.name} (copy)` }));
+        await this.repository.saveSchedule(schedule.copy({ id: 0, syncId: '', isActive: false, name: `${schedule.name} (copy)` }));
     }
 }

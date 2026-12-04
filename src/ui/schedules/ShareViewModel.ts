@@ -2,12 +2,13 @@ import { Observable, ValueSubject } from '../../data/Observable';
 import { WorkoutRepository } from '../../data/repository/WorkoutRepository';
 import { encodeQr, QrMatrix } from '../../data/share/QrMatrix';
 import * as ShareCodec from '../../data/share/ShareCodec';
+import * as Formatters from '../../domain/logic/Formatters';
 import { Disposable } from '../common/AppContext';
 import { ShareKind } from '../navigation/Routes';
 
 /*
  * ShareUiState
- * The share code for a routine or schedule plus an optional QR rendering of it.
+ * The share code for a routine or schedule plus an optional QR rendering of it, and whether a schedule's code carries the sender's workout history.
  */
 export interface ShareUiState
 {
@@ -17,12 +18,14 @@ export interface ShareUiState
     code : string;
     qr : QrMatrix | null;
     qrTooLarge : boolean;
+    canIncludeProgress : boolean;
+    includeProgress : boolean;
     error : string | null;
 }
 
 export function initialShareState() : ShareUiState
 {
-    return { loading: true, title: '', summary: '', code: '', qr: null, qrTooLarge: false, error: null };
+    return { loading: true, title: '', summary: '', code: '', qr: null, qrTooLarge: false, canIncludeProgress: false, includeProgress: false, error: null };
 }
 
 interface BuiltShare
@@ -34,15 +37,17 @@ interface BuiltShare
 
 /*
  * ShareViewModel
- * Encodes a routine or schedule as a share code and its QR matrix. Large plans may exceed QR capacity, in which case only the text code is offered.
+ * Encodes a routine or schedule as a share code and its QR matrix. A schedule can optionally carry the sender's progress logs and workout calendar (off by default); large plans and most codes with history exceed QR capacity, in which case only the text code is offered.
  */
 export class ShareViewModel implements Disposable
 {
-    private readonly subject : ValueSubject<ShareUiState> = new ValueSubject(initialShareState());
+    private readonly subject : ValueSubject<ShareUiState>;
     private disposed : boolean = false;
+    private generation : number = 0;
 
     constructor(private readonly repository : WorkoutRepository, private readonly kind : ShareKind, private readonly id : number)
     {
+        this.subject = new ValueSubject({ ...initialShareState(), canIncludeProgress: kind === 'schedule' });
         void this.load();
     }
 
@@ -61,7 +66,18 @@ export class ShareViewModel implements Disposable
         this.disposed = true;
     }
 
-    private async build() : Promise<BuiltShare>
+    // The previous code stays on screen while the new one is built, so the toggle does not flash a spinner.
+    setIncludeProgress(enabled : boolean) : Promise<void>
+    {
+        if (!this.current.canIncludeProgress || this.current.includeProgress === enabled)
+        {
+            return Promise.resolve();
+        }
+        this.subject.update((state) => ({ ...state, includeProgress: enabled }));
+        return this.load();
+    }
+
+    private async build(includeProgress : boolean) : Promise<BuiltShare>
     {
         if (this.kind === 'routine')
         {
@@ -77,23 +93,32 @@ export class ShareViewModel implements Disposable
         {
             throw new Error('Schedule not found');
         }
-        return { title: schedule.name, summary: `${schedule.activeDayCount}/7 training days · ${schedule.allRoutines.length} routines`, code: ShareCodec.encodeSchedule(schedule) };
+        const summary = `${schedule.activeDayCount}/7 training days · ${schedule.allRoutines.length} routines`;
+        if (!includeProgress)
+        {
+            return { title: schedule.name, summary, code: ShareCodec.encodeSchedule(schedule) };
+        }
+        const history = await this.repository.getScheduleHistory(schedule);
+        return { title: schedule.name, summary: `${summary} · ${Formatters.count(history.progress.length, 'exercise log')}`, code: ShareCodec.encodeSchedule(schedule, history) };
     }
 
+    // A generation counter drops a slow build that a later toggle has already superseded.
     private async load() : Promise<void>
     {
+        const generation = ++this.generation;
+        const includeProgress = this.current.includeProgress;
         let next : ShareUiState;
         try
         {
-            const built = await this.build();
+            const built = await this.build(includeProgress);
             const qr = encodeQr(built.code);
-            next = { ...initialShareState(), loading: false, ...built, qr, qrTooLarge: qr == null };
+            next = { ...this.current, loading: false, error: null, ...built, qr, qrTooLarge: qr == null };
         }
         catch (error)
         {
-            next = { ...initialShareState(), loading: false, error: error instanceof Error && error.message.length > 0 ? error.message : 'Could not build the share code' };
+            next = { ...this.current, loading: false, code: '', qr: null, qrTooLarge: false, error: error instanceof Error && error.message.length > 0 ? error.message : 'Could not build the share code' };
         }
-        if (!this.disposed)
+        if (!this.disposed && generation === this.generation)
         {
             this.subject.set(next);
         }

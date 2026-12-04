@@ -108,6 +108,13 @@ export class ProgressEntry implements ProgressEntryFields
     }
 }
 
+// The logged sessions and day outcomes that belong to one schedule's exercises and routines, as sent along when a schedule is shared with progress.
+export interface ScheduleHistory
+{
+    readonly progress : readonly ProgressEntry[];
+    readonly completions : readonly WorkoutCompletion[];
+}
+
 // Per-exercise aggregate used by the progress grid: how many sessions were logged and when the latest happened.
 export interface ProgressSummary
 {

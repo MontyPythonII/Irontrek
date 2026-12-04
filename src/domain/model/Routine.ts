@@ -58,6 +58,7 @@ export class RoutineSlot
 export interface RoutineFields
 {
     id : number;
+    syncId : string;
     name : string;
     description : string;
     slots : readonly RoutineSlot[];
@@ -65,11 +66,12 @@ export interface RoutineFields
 
 /*
  * Routine
- * Named, ordered list of slots. Aggregates such as set count and volume are computed from each slot's preferred exercise so a routine with alternatives still reads as one workout.
+ * Named, ordered list of slots. Aggregates such as set count and volume are computed from each slot's preferred exercise so a routine with alternatives still reads as one workout. The syncId is the identity a share code carries so a later share can update this routine; empty means storage assigns one.
  */
 export class Routine implements RoutineFields
 {
     readonly id : number;
+    readonly syncId : string;
     readonly name : string;
     readonly description : string;
     readonly slots : readonly RoutineSlot[];
@@ -77,6 +79,7 @@ export class Routine implements RoutineFields
     constructor(init : Partial<RoutineFields> & { name : string })
     {
         this.id = init.id ?? 0;
+        this.syncId = init.syncId ?? '';
         this.name = init.name;
         this.description = init.description ?? '';
         this.slots = init.slots ?? [];
@@ -84,7 +87,7 @@ export class Routine implements RoutineFields
 
     copy(changes : Partial<RoutineFields>) : Routine
     {
-        return new Routine({ id: this.id, name: this.name, description: this.description, slots: this.slots, ...changes });
+        return new Routine({ id: this.id, syncId: this.syncId, name: this.name, description: this.description, slots: this.slots, ...changes });
     }
 
     get primaryExercises() : Exercise[]

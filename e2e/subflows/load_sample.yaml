@@ -1,0 +1,18 @@
+# A fresh install starts empty, so flows that exercise the sample plan add it from Settings first, the same way a user would.
+appId: io.github.montypythonii.irontrek.rn
+---
+- tapOn:
+    id: "settingsButton"
+- scrollUntilVisible:
+    element:
+      id: "loadSampleRow"
+    direction: DOWN
+- tapOn:
+    id: "loadSampleRow"
+- tapOn:
+    id: "confirmButton"
+- assertVisible: "Sample plan added"
+- back
+- extendedWaitUntil:
+    visible: "Hypertrophy Block A"
+    timeout: 10000

@@ -1,8 +1,16 @@
-# Every tab opens with the seeded sample plan, and system back from a tab returns to Home first.
+# A fresh install is empty; after adding the sample plan every tab shows it, and system back from a tab returns to Home first.
 appId: io.github.montypythonii.irontrek.rn
 name: Navigation and sample data
 ---
 - runFlow: subflows/launch_fresh.yaml
+- assertVisible: "No active schedule"
+- tapOn:
+    id: "tab-Exercises"
+- assertNotVisible:
+    id: "exerciseCard-Barbell Back Squat"
+- tapOn:
+    id: "tab-Home"
+- runFlow: subflows/load_sample.yaml
 - assertVisible: "Iron Trek"
 - assertVisible: "Hypertrophy Block A"
 - assertVisible: "UPCOMING"

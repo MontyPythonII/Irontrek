@@ -73,7 +73,6 @@ export interface UserSettingsFields
     barWeightPerSide : boolean;
     lastRestSeconds : number;
     dateOverride : LocalDate | null;
-    sampleSeeded : boolean;
 }
 
 const DEFAULT_FIELDS : UserSettingsFields = {
@@ -90,8 +89,7 @@ const DEFAULT_FIELDS : UserSettingsFields = {
     backgroundTimerAlerts: true,
     barWeightPerSide: false,
     lastRestSeconds: 0,
-    dateOverride: null,
-    sampleSeeded: false
+    dateOverride: null
 };
 
 /*
@@ -114,7 +112,6 @@ export class UserSettings implements UserSettingsFields
     readonly barWeightPerSide : boolean;
     readonly lastRestSeconds : number;
     readonly dateOverride : LocalDate | null;
-    readonly sampleSeeded : boolean;
 
     constructor(fields : Partial<UserSettingsFields> = {})
     {
@@ -133,7 +130,6 @@ export class UserSettings implements UserSettingsFields
         this.barWeightPerSide = merged.barWeightPerSide;
         this.lastRestSeconds = merged.lastRestSeconds;
         this.dateOverride = merged.dateOverride;
-        this.sampleSeeded = merged.sampleSeeded;
     }
 
     copy(changes : Partial<UserSettingsFields>) : UserSettings
@@ -157,8 +153,7 @@ export class UserSettings implements UserSettingsFields
             backgroundTimerAlerts: this.backgroundTimerAlerts,
             barWeightPerSide: this.barWeightPerSide,
             lastRestSeconds: this.lastRestSeconds,
-            dateOverride: this.dateOverride,
-            sampleSeeded: this.sampleSeeded
+            dateOverride: this.dateOverride
         };
     }
 
@@ -209,11 +204,10 @@ const Keys =
     backgroundTimerAlerts: 'background_timer_alerts',
     barWeightPerSide: 'bar_weight_per_side',
     lastRestSeconds: 'last_rest_seconds',
-    dateOverride: 'date_override',
-    sampleSeeded: 'sample_seeded'
+    dateOverride: 'date_override'
 } as const;
 
-type BooleanSettingKey = 'dynamicColor' | 'showDescriptions' | 'autoStartRestTimer' | 'keepScreenOn' | 'soundCues' | 'hapticCues' | 'rememberAlternativeChoice' | 'backgroundTimerAlerts' | 'barWeightPerSide' | 'sampleSeeded';
+type BooleanSettingKey = 'dynamicColor' | 'showDescriptions' | 'autoStartRestTimer' | 'keepScreenOn' | 'soundCues' | 'hapticCues' | 'rememberAlternativeChoice' | 'backgroundTimerAlerts' | 'barWeightPerSide';
 
 /*
  * SettingsRepository
@@ -253,8 +247,7 @@ export class SettingsRepository
             backgroundTimerAlerts: await readBoolean(Keys.backgroundTimerAlerts, true),
             barWeightPerSide: await readBoolean(Keys.barWeightPerSide, false),
             lastRestSeconds: Number.isFinite(lastRest) ? lastRest : 0,
-            dateOverride: overrideRaw.trim().length === 0 ? null : LocalDate.tryParse(overrideRaw),
-            sampleSeeded: await readBoolean(Keys.sampleSeeded, false)
+            dateOverride: overrideRaw.trim().length === 0 ? null : LocalDate.tryParse(overrideRaw)
         });
         return new SettingsRepository(store, settings);
     }
@@ -338,11 +331,6 @@ export class SettingsRepository
     setDateOverride(date : LocalDate | null) : Promise<void>
     {
         return this.edit({ dateOverride: date }, Keys.dateOverride, date?.toString() ?? '');
-    }
-
-    setSampleSeeded(seeded : boolean) : Promise<void>
-    {
-        return this.editBoolean('sampleSeeded', seeded);
     }
 
     private editBoolean(field : BooleanSettingKey, enabled : boolean) : Promise<void>

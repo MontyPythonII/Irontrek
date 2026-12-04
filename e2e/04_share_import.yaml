@@ -1,8 +1,9 @@
-# Shares a routine as a code, then pastes it into the import screen and imports a second copy.
+# Shares a routine as a code and imports a second copy, then shares a schedule with progress and scans it back, which offers to update the copy already on the phone.
 appId: io.github.montypythonii.irontrek.rn
 name: Share and import
 ---
 - runFlow: subflows/launch_fresh.yaml
+- runFlow: subflows/load_sample.yaml
 - tapOn:
     id: "tab-Routines"
 - tapOn:
@@ -35,6 +36,38 @@ name: Share and import
     id: "tab-Routines"
 # The import adds a second Push Day next to the original five routines.
 - assertVisible: "6 ROUTINES"
+
+# Sharing a schedule leaves progress out until it is switched on.
+- tapOn:
+    id: "tab-Schedules"
+- tapOn:
+    id: "scheduleMenu-Hypertrophy Block A"
+- tapOn:
+    id: "menuShare"
+- assertVisible:
+    id: "includeProgressToggle"
+- assertNotVisible: ".*exercise logs?"
+- tapOn:
+    id: "includeProgressToggle"
+- assertVisible: ".*exercise logs?"
+- tapOn:
+    id: "copyCode"
+- assertVisible: "Code copied"
+- back
+
+# The phone already holds this schedule, so importing it offers to update that copy, which has nothing new.
+- tapOn:
+    id: "importAction"
+- tapOn:
+    id: "pasteButton"
+- assertVisible:
+    id: "linkedSchedule"
+- assertVisible: "Update my copy"
+- tapOn:
+    id: "importButton"
+- assertVisible: ".*is already up to date"
+- tapOn:
+    id: "doneButton"
 
 # A code that is not a share code is rejected.
 - tapOn:

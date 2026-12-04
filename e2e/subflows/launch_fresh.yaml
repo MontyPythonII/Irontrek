@@ -1,4 +1,4 @@
-# Starts the app from a clean install state: the first launch seeds the sample plan, and notification permission is pre-granted so the workout screen's prompt never blocks a flow.
+# Starts the app from a clean install state, which is empty (no exercises, routines or schedules); flows that need the sample plan run load_sample.yaml next. Notification permission is pre-granted so the workout screen's prompt never blocks a flow.
 appId: io.github.montypythonii.irontrek.rn
 ---
 - launchApp:

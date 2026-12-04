@@ -3,12 +3,13 @@ import { Exercise, ExerciseSet, RepRange } from '../../domain/model/Exercise';
 import { LocalDate } from '../../domain/model/LocalDate';
 import { MAX_SLOT_OPTIONS, Routine, RoutineSlot } from '../../domain/model/Routine';
 import { DAYS_PER_WEEK, Schedule } from '../../domain/model/Schedule';
-import { DistanceUnit, ExerciseMetric, WeightUnit } from '../../domain/model/Units';
+import { ProgressEntry, ScheduleHistory, WorkoutCompletion } from '../../domain/model/Tracking';
+import { CompletionStatus, DistanceUnit, ExerciseMetric, WeightUnit } from '../../domain/model/Units';
 import { base64UrlDecode, base64UrlEncode, utf8Decode, utf8Encode } from './Bytes';
 import { EMPTY_ARRAY, JsonArray, JsonFormatError, JsonObject } from './JsonReader';
 
 /*
- * Encodes routines and schedules as compact text codes (JSON, deflated, base64url) for sharing to another phone, and decodes both this app's codes and the legacy short-key format produced by the earlier Flutter app. Codes are interchangeable with the original Kotlin app in both directions.
+ * Encodes routines and schedules as compact text codes (JSON, deflated, base64url) for sharing to another phone, and decodes both this app's codes and the legacy short-key format produced by the earlier Flutter app. Codes are interchangeable with the original Kotlin app in both directions: the optional fields this app adds (uid, repRange, progress, completions) are ignored by readers that do not know them.
  */
 
 const PREFIX : string = 'irontrek:';
@@ -17,10 +18,32 @@ const Z_BUF_ERROR : number = -5;
 
 export const SHARE_PREFIX : string = PREFIX;
 
-// Result of decoding a share code: either a routine or a whole schedule, with all exercises embedded and no database ids.
+// One logged session travelling with a shared schedule. Exercises and routines are named by sync id because the recipient's database ids are not known until the import creates them.
+export interface SharedProgress
+{
+    readonly exerciseSyncId : string;
+    readonly routineSyncId : string | null;
+    readonly entry : ProgressEntry;
+}
+
+// One day's outcome for a shared routine, named by sync id for the same reason as SharedProgress.
+export interface SharedCompletion
+{
+    readonly routineSyncId : string;
+    readonly completion : WorkoutCompletion;
+}
+
+// The sender's logged history for a shared schedule, so the recipient's charts and calendar continue from where the sender is.
+export interface SharedHistory
+{
+    readonly progress : readonly SharedProgress[];
+    readonly completions : readonly SharedCompletion[];
+}
+
+// Result of decoding a share code: either a routine or a whole schedule (optionally with the sender's history), with all exercises embedded and no database ids.
 export type SharePayload =
     | { readonly kind : 'routine'; readonly routine : Routine }
-    | { readonly kind : 'schedule'; readonly schedule : Schedule };
+    | { readonly kind : 'schedule'; readonly schedule : Schedule; readonly history : SharedHistory | null };
 
 /*
  * ShareCodecError
@@ -41,6 +64,7 @@ export type JsonExercise = {
     restSeconds : number;
     repRange? : { min : number; max : number };
     sets : { value : number; weight : number; note : string }[];
+    uid? : string;
 };
 
 export function encodeRoutine(routine : Routine) : string
@@ -49,7 +73,14 @@ export function encodeRoutine(routine : Routine) : string
     return PREFIX + compress(JSON.stringify(root));
 }
 
-export function encodeSchedule(schedule : Schedule) : string
+export function encodeSchedule(schedule : Schedule, history : ScheduleHistory | null = null) : string
+{
+    const root = { v: FORMAT_VERSION, type: 'schedule', schedule: scheduleToJson(schedule, history) };
+    return PREFIX + compress(JSON.stringify(root));
+}
+
+// The schedule body of a share code. Also stored by the recipient as the "last received" snapshot that later updates are compared against.
+export function scheduleToJson(schedule : Schedule, history : ScheduleHistory | null = null) : object
 {
     const routines : Routine[] = [];
     const week = schedule.days.map((day) => day.map((routine) =>
@@ -62,15 +93,32 @@ export function encodeSchedule(schedule : Schedule) : string
         }
         return index;
     }));
-    const body = {
+    const body : Record<string, unknown> = {
         name: schedule.name,
         startDate: schedule.startDate.toString(),
         endDate: schedule.endDate?.toString() ?? null,
         routines: routines.map(routineToJson),
         week
     };
-    const root = { v: FORMAT_VERSION, type: 'schedule', schedule: body };
-    return PREFIX + compress(JSON.stringify(root));
+    withUid(body, schedule.syncId);
+    if (history != null)
+    {
+        Object.assign(body, historyToJson(routines, history));
+    }
+    return body;
+}
+
+// Reads back a body written by scheduleToJson; null when it is unreadable so a damaged snapshot only disables merging instead of failing an update.
+export function scheduleFromText(text : string, today : LocalDate) : Schedule | null
+{
+    try
+    {
+        return scheduleFromJson(JsonObject.parse(text), today);
+    }
+    catch
+    {
+        return null;
+    }
 }
 
 // Accepts this app's prefixed codes, legacy compressed codes, and raw JSON. Throws ShareCodecError on anything unreadable.
@@ -103,11 +151,12 @@ export function decode(raw : string, today : LocalDate = LocalDate.now()) : Shar
         }
         if (root.has('schedule'))
         {
-            return { kind: 'schedule', schedule: scheduleFromJson(root.getJSONObject('schedule'), today) };
+            const body = root.getJSONObject('schedule');
+            return { kind: 'schedule', schedule: scheduleFromJson(body, today), history: historyFromJson(body) };
         }
         if (root.has('r') || root.has('routines'))
         {
-            return { kind: 'schedule', schedule: legacyScheduleFromJson(root, today) };
+            return { kind: 'schedule', schedule: legacyScheduleFromJson(root, today), history: null };
         }
         if (root.has('e') && root.has('n'))
         {
@@ -140,21 +189,138 @@ export function exerciseToJson(exercise : Exercise) : JsonExercise
         restSeconds: exercise.restSeconds,
         sets: exercise.sets.map((set) => ({ value: set.value, weight: set.weight, note: set.note }))
     };
-    // Written only when set so codes without a range stay byte-identical to the original app's, which keeps QR codes small and older readers unaffected.
+    // Written only when set so codes stay as small as possible for QR, and readers that predate the field are unaffected.
     if (exercise.repRange != null)
     {
         json.repRange = { min: exercise.repRange.min, max: exercise.repRange.max };
+    }
+    if (exercise.syncId.length > 0)
+    {
+        json.uid = exercise.syncId;
     }
     return json;
 }
 
 export function routineToJson(routine : Routine) : object
 {
-    return {
+    const json : Record<string, unknown> = {
         name: routine.name,
         description: routine.description,
         slots: routine.slots.map((slot) => ({ preferred: slot.safePreferredIndex, options: slot.options.map(exerciseToJson) }))
     };
+    withUid(json, routine.syncId);
+    return json;
+}
+
+function withUid(json : Record<string, unknown>, syncId : string) : void
+{
+    if (syncId.length > 0)
+    {
+        json.uid = syncId;
+    }
+}
+
+// Shared fields of a logged session, used by both share codes and backups so the two stay in step.
+export function progressBodyToJson(entry : ProgressEntry) : Record<string, unknown>
+{
+    return {
+        date: entry.date.toString(),
+        completedAt: entry.completedAt,
+        metric: entry.metric.storageKey,
+        weightUnit: entry.weightUnit.storageKey,
+        distanceUnit: entry.distanceUnit.storageKey,
+        sets: entry.sets.map((set) => ({ value: set.value, weight: set.weight, skipped: set.skipped }))
+    };
+}
+
+// Null when the date is unreadable, because a session with no day cannot be placed in history.
+export function progressBodyFromJson(json : JsonObject, exerciseId : number, routineId : number | null) : ProgressEntry | null
+{
+    const date = LocalDate.tryParse(json.optString('date'));
+    if (date == null)
+    {
+        return null;
+    }
+    const sets = (json.optJSONArray('sets') ?? EMPTY_ARRAY).objects()
+        .map((set) => new ExerciseSet(set.optDouble('value', 0), set.optDouble('weight', 0), '', set.optBoolean('skipped', false)));
+    return new ProgressEntry({
+        exerciseId,
+        routineId,
+        scheduleId: null,
+        date,
+        completedAt: json.optLong('completedAt', 0),
+        metric: ExerciseMetric.fromKey(json.optString('metric')),
+        weightUnit: WeightUnit.fromKey(json.optString('weightUnit')),
+        distanceUnit: DistanceUnit.fromKey(json.optString('distanceUnit')),
+        sets
+    });
+}
+
+// Sessions and day outcomes are kept only when they belong to an exercise or routine in the code, since anything else could not be reattached on the other phone.
+function historyToJson(routines : readonly Routine[], history : ScheduleHistory) : { progress : object[]; completions : object[] }
+{
+    const exerciseUids = new Map<number, string>();
+    for (const exercise of routines.flatMap((routine) => routine.allExercises))
+    {
+        if (exercise.syncId.length > 0)
+        {
+            exerciseUids.set(exercise.id, exercise.syncId);
+        }
+    }
+    const routineUids = new Map(routines.filter((routine) => routine.syncId.length > 0).map((routine) => [routine.id, routine.syncId]));
+    const progress = history.progress.flatMap((entry) =>
+    {
+        const exercise = exerciseUids.get(entry.exerciseId);
+        if (exercise == null)
+        {
+            return [];
+        }
+        const routine = entry.routineId == null ? null : (routineUids.get(entry.routineId) ?? null);
+        return [{ exercise, routine, ...progressBodyToJson(entry) }];
+    });
+    const completions = history.completions.flatMap((completion) =>
+    {
+        const routine = completion.routineId == null ? undefined : routineUids.get(completion.routineId);
+        if (routine == null)
+        {
+            return [];
+        }
+        return [{ routine, routineName: completion.routineName, date: completion.date.toString(), status: completion.status.storageKey, completedAt: completion.completedAt }];
+    });
+    return { progress, completions };
+}
+
+function historyFromJson(json : JsonObject) : SharedHistory | null
+{
+    const progressArray = json.optJSONArray('progress');
+    const completionArray = json.optJSONArray('completions');
+    if (progressArray == null && completionArray == null)
+    {
+        return null;
+    }
+    const progress = (progressArray ?? EMPTY_ARRAY).objects().flatMap((item) =>
+    {
+        const exerciseSyncId = item.optString('exercise', '');
+        const entry = progressBodyFromJson(item, 0, null);
+        if (exerciseSyncId.length === 0 || entry == null)
+        {
+            return [];
+        }
+        return [{ exerciseSyncId, routineSyncId: item.isNull('routine') ? null : item.optString('routine'), entry }];
+    });
+    const completions = (completionArray ?? EMPTY_ARRAY).objects().flatMap((item) =>
+    {
+        const routineSyncId = item.optString('routine', '');
+        const date = LocalDate.tryParse(item.optString('date'));
+        const status = CompletionStatus.fromKey(item.optString('status'));
+        if (routineSyncId.length === 0 || date == null || status == null)
+        {
+            return [];
+        }
+        const completion = new WorkoutCompletion({ date, scheduleId: null, routineId: null, routineName: item.optString('routineName', ''), status, completedAt: item.optLong('completedAt', 0) });
+        return [{ routineSyncId, completion }];
+    });
+    return { progress, completions };
 }
 
 // --- JSON readers for this app's format ---
@@ -170,6 +336,7 @@ export function exerciseFromJson(json : JsonObject) : Exercise
     }
     const range = json.optJSONObject('repRange');
     return new Exercise({
+        syncId: json.optString('uid', ''),
         name: ifBlank(json.optString('name', 'Exercise'), 'Exercise'),
         description: json.optString('description', ''),
         metric: ExerciseMetric.fromKey(json.optString('metric')),
@@ -201,7 +368,7 @@ export function routineFromJson(json : JsonObject) : Routine
             slots.push(new RoutineSlot(options, clamp(slotJson.optInt('preferred', 0), 0, options.length - 1)));
         }
     }
-    return new Routine({ name: ifBlank(json.optString('name', 'Routine'), 'Routine'), description: json.optString('description', ''), slots });
+    return new Routine({ syncId: json.optString('uid', ''), name: ifBlank(json.optString('name', 'Routine'), 'Routine'), description: json.optString('description', ''), slots });
 }
 
 function scheduleFromJson(json : JsonObject, today : LocalDate) : Schedule
@@ -215,6 +382,7 @@ function scheduleFromJson(json : JsonObject, today : LocalDate) : Schedule
     const week = json.optJSONArray('week') ?? EMPTY_ARRAY;
     const days = Array.from({ length: DAYS_PER_WEEK }, (_, dayIndex) => pickRoutines(routines, week.optJSONArray(dayIndex) ?? EMPTY_ARRAY));
     return new Schedule({
+        syncId: json.optString('uid', ''),
         name: ifBlank(json.optString('name', 'Schedule'), 'Schedule'),
         startDate: LocalDate.tryParse(json.optString('startDate')) ?? today,
         endDate: parseOptionalDate(json.optString('endDate', '')),

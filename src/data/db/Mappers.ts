@@ -24,6 +24,7 @@ export interface ExerciseRow
     createdAt : number;
     repRangeMin : number | null;
     repRangeMax : number | null;
+    syncId : string | null;
 }
 
 export interface ExerciseSetRow
@@ -42,6 +43,7 @@ export interface RoutineRow
     name : string;
     description : string;
     createdAt : number;
+    syncId : string | null;
 }
 
 export interface RoutineExerciseRow
@@ -62,6 +64,8 @@ export interface ScheduleRow
     startDate : string;
     endDate : string | null;
     createdAt : number;
+    syncId : string | null;
+    syncBase : string | null;
 }
 
 export interface ScheduleRoutineRow
@@ -145,6 +149,7 @@ export function exerciseToDomain(row : ExerciseRow, sets : readonly ExerciseSetR
 {
     return new Exercise({
         id: row.id,
+        syncId: row.syncId ?? '',
         name: row.name,
         description: row.description,
         metric: ExerciseMetric.fromKey(row.metric),
@@ -174,7 +179,7 @@ export function routineToDomain(row : RoutineRow, entries : readonly RoutineExer
         const preferred = Math.max(ordered.findIndex((entry) => fromSqlBoolean(entry.preferred)), 0);
         slots.push(new RoutineSlot(ordered.map((entry) => exercisesById.get(entry.exerciseId) as Exercise), preferred));
     }
-    return new Routine({ id: row.id, name: row.name, description: row.description, slots });
+    return new Routine({ id: row.id, syncId: row.syncId ?? '', name: row.name, description: row.description, slots });
 }
 
 export function scheduleToDomain(row : ScheduleRow, assignments : readonly ScheduleRoutineRow[], routinesById : ReadonlyMap<number, Routine>, today : LocalDate) : Schedule
@@ -191,6 +196,7 @@ export function scheduleToDomain(row : ScheduleRow, assignments : readonly Sched
     }
     return new Schedule({
         id: row.id,
+        syncId: row.syncId ?? '',
         name: row.name,
         isActive: fromSqlBoolean(row.isActive),
         startDate: LocalDate.tryParse(row.startDate) ?? today,

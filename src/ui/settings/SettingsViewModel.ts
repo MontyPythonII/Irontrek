@@ -151,7 +151,6 @@ export class SettingsViewModel implements Disposable
             {
                 case 'loadSample':
                     await SampleData.seed(this.repository, true);
-                    await this.settings.setSampleSeeded(true);
                     this.messages.emit('Sample plan added');
                     return;
                 case 'resetDefaults':

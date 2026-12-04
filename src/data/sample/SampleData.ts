@@ -6,12 +6,12 @@ import { ExerciseMetric } from '../../domain/model/Units';
 import { WorkoutRepository } from '../repository/WorkoutRepository';
 
 /*
- * A starter hypertrophy plan so a fresh install has something to train with immediately. Includes slots with alternatives to show how exercise choices work.
+ * A starter hypertrophy plan the user can add from Settings to have something to train with immediately. Includes slots with alternatives to show how exercise choices work.
  */
 
 export async function seed(repository : WorkoutRepository, activate : boolean, today : LocalDate = LocalDate.now()) : Promise<void>
 {
-    await repository.importSchedule(buildSchedule(today), activate);
+    await repository.importSchedule(buildSchedule(today), { activate });
 }
 
 function lift(name : string, description : string, sets : number, reps : number, weight : number, barExercise : boolean = false, rest : number = 90) : Exercise

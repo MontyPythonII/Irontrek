@@ -3,7 +3,8 @@ import { Exercise, ExerciseSet, RepRange } from '../../domain/model/Exercise';
 import { LocalDate } from '../../domain/model/LocalDate';
 import { Routine, RoutineSlot } from '../../domain/model/Routine';
 import { Schedule } from '../../domain/model/Schedule';
-import { DistanceUnit, ExerciseMetric, WeightUnit } from '../../domain/model/Units';
+import { ProgressEntry, WorkoutCompletion } from '../../domain/model/Tracking';
+import { CompletionStatus, DistanceUnit, ExerciseMetric, WeightUnit } from '../../domain/model/Units';
 import { base64UrlDecode, base64UrlEncode, utf8Decode, utf8Encode } from '../share/Bytes';
 import * as ShareCodec from '../share/ShareCodec';
 import { SharePayload, ShareCodecError } from '../share/ShareCodec';
@@ -191,6 +192,77 @@ describe('ShareCodec', () =>
         expect(routine.slots[0].primary.name).toBe('Deadlift');
         expect(routine.slots[0].primary.weightUnit).toBe(WeightUnit.KG);
         expect(routine.slots[0].primary.sets.map((set) => set.weight)).toEqual([100, 102.5]);
+    });
+});
+
+describe('ShareCodec sync and history', () =>
+{
+    const linkedBench = bench.copy({ id: 1, syncId: '00000000000000a1' });
+    const linkedPush = new Routine({ id: 7, syncId: '00000000000000b1', name: 'Push', slots: [RoutineSlot.single(linkedBench)] });
+    const linkedBenchDay = new Routine({ id: 8, syncId: '00000000000000b2', name: 'Bench Day', slots: [RoutineSlot.single(linkedBench)] });
+    const linkedPlan = new Schedule({ id: 3, syncId: '00000000000000c1', name: 'Block', startDate: LocalDate.of(2026, 10, 5), days: [[linkedPush], [linkedBenchDay], [], [], [], [], []] });
+    const logged = new ProgressEntry({
+        exerciseId: 1,
+        routineId: 7,
+        scheduleId: 3,
+        date: LocalDate.of(2026, 10, 5),
+        completedAt: 1234,
+        metric: ExerciseMetric.REPS,
+        weightUnit: WeightUnit.KG,
+        distanceUnit: DistanceUnit.METERS,
+        sets: [new ExerciseSet(8, 70), new ExerciseSet(6, 70, '', true)]
+    });
+    const finished = new WorkoutCompletion({ date: LocalDate.of(2026, 10, 5), scheduleId: 3, routineId: 7, routineName: 'Push', status: CompletionStatus.COMPLETED, completedAt: 1300 });
+
+    function historyOf(payload : SharePayload) : ShareCodec.SharedHistory | null
+    {
+        if (payload.kind !== 'schedule')
+        {
+            throw new Error('Expected a schedule payload');
+        }
+        return payload.history;
+    }
+
+    it('carries sync ids so a later share can update the same items', () =>
+    {
+        const decoded = asSchedule(ShareCodec.decode(ShareCodec.encodeSchedule(linkedPlan)));
+        expect(decoded.syncId).toBe('00000000000000c1');
+        expect(decoded.days[0][0].syncId).toBe('00000000000000b1');
+        expect(decoded.days[0][0].slots[0].primary.syncId).toBe('00000000000000a1');
+        expect(decoded.days[1][0].slots[0].primary.syncId).toBe('00000000000000a1');
+        expect(asRoutine(ShareCodec.decode(ShareCodec.encodeRoutine(linkedPush))).syncId).toBe('00000000000000b1');
+    });
+
+    it('leaves sync ids out for items that have none, so such codes are unchanged', () =>
+    {
+        expect('uid' in ShareCodec.exerciseToJson(plank)).toBe(false);
+        expect('uid' in ShareCodec.routineToJson(push)).toBe(false);
+        expect(asSchedule(ShareCodec.decode(ShareCodec.encodeSchedule(new Schedule({ name: 'Old', days: [[push], [], [], [], [], [], []] })))).syncId).toBe('');
+    });
+
+    it('includes history only when asked, keyed by sync id', () =>
+    {
+        expect(historyOf(ShareCodec.decode(ShareCodec.encodeSchedule(linkedPlan)))).toBeNull();
+        const stray = logged.copy({ exerciseId: 99 });
+        const history = historyOf(ShareCodec.decode(ShareCodec.encodeSchedule(linkedPlan, { progress: [logged, stray], completions: [finished] }))) as ShareCodec.SharedHistory;
+        expect(history.progress).toHaveLength(1);
+        const [shared] = history.progress;
+        expect(shared.exerciseSyncId).toBe('00000000000000a1');
+        expect(shared.routineSyncId).toBe('00000000000000b1');
+        expect(shared.entry.date.toString()).toBe('2026-10-05');
+        expect(shared.entry.completedAt).toBe(1234);
+        expect(shared.entry.weightUnit).toBe(WeightUnit.KG);
+        expect(shared.entry.sets).toEqual(logged.sets);
+        expect(history.completions).toHaveLength(1);
+        expect(history.completions[0].routineSyncId).toBe('00000000000000b1');
+        expect(history.completions[0].completion.status).toBe(CompletionStatus.COMPLETED);
+        expect(history.completions[0].completion.completedAt).toBe(1300);
+    });
+
+    it('keeps a session logged outside any routine', () =>
+    {
+        const history = historyOf(ShareCodec.decode(ShareCodec.encodeSchedule(linkedPlan, { progress: [logged.copy({ routineId: null, scheduleId: null })], completions: [] }))) as ShareCodec.SharedHistory;
+        expect(history.progress[0].routineSyncId).toBeNull();
     });
 });
 

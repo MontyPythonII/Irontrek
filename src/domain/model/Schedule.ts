@@ -32,6 +32,7 @@ export function emptyWeek() : Routine[][]
 export interface ScheduleFields
 {
     id : number;
+    syncId : string;
     name : string;
     isActive : boolean;
     startDate : LocalDate;
@@ -41,11 +42,12 @@ export interface ScheduleFields
 
 /*
  * Schedule
- * A weekly plan assigning an ordered list of routines to each day. An empty day list is a rest day. The optional date range bounds when missed days count as skipped in the log.
+ * A weekly plan assigning an ordered list of routines to each day. An empty day list is a rest day. The optional date range bounds when missed days count as skipped in the log. The syncId links copies of one shared plan across phones so a re-share updates the recipient's copy; empty means storage assigns one.
  */
 export class Schedule implements ScheduleFields
 {
     readonly id : number;
+    readonly syncId : string;
     readonly name : string;
     readonly isActive : boolean;
     readonly startDate : LocalDate;
@@ -55,6 +57,7 @@ export class Schedule implements ScheduleFields
     constructor(init : Partial<ScheduleFields> & { name : string })
     {
         this.id = init.id ?? 0;
+        this.syncId = init.syncId ?? '';
         this.name = init.name;
         this.isActive = init.isActive ?? false;
         this.startDate = init.startDate ?? LocalDate.now();
@@ -70,6 +73,7 @@ export class Schedule implements ScheduleFields
     {
         return new Schedule({
             id: this.id,
+            syncId: this.syncId,
             name: this.name,
             isActive: this.isActive,
             startDate: this.startDate,

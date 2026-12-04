@@ -3,6 +3,7 @@ appId: io.github.montypythonii.irontrek.rn
 name: Silver theme
 ---
 - runFlow: subflows/launch_fresh.yaml
+- runFlow: subflows/load_sample.yaml
 - takeScreenshot: silver_light_home
 - tapOn:
     id: "settingsButton"

@@ -54,6 +54,7 @@ export class RepRange
 export interface ExerciseFields
 {
     id : number;
+    syncId : string;
     name : string;
     description : string;
     metric : ExerciseMetric;
@@ -85,11 +86,12 @@ export interface UniformExerciseInit
 
 /*
  * Exercise
- * Immutable description of an exercise: identity, how it is measured, its units, inter-set rest, an optional suggested rep range, and the ordered per-set defaults that seed each workout.
+ * Immutable description of an exercise: identity, how it is measured, its units, inter-set rest, an optional suggested rep range, and the ordered per-set defaults that seed each workout. The syncId is a device-independent identity that travels in share codes so a later share of the same plan can update this exercise instead of duplicating it; an empty syncId means storage assigns one.
  */
 export class Exercise implements ExerciseFields
 {
     readonly id : number;
+    readonly syncId : string;
     readonly name : string;
     readonly description : string;
     readonly metric : ExerciseMetric;
@@ -104,6 +106,7 @@ export class Exercise implements ExerciseFields
     constructor(init : ExerciseInit)
     {
         this.id = init.id ?? 0;
+        this.syncId = init.syncId ?? '';
         this.name = init.name;
         this.description = init.description ?? '';
         this.metric = init.metric ?? ExerciseMetric.REPS;
@@ -125,6 +128,7 @@ export class Exercise implements ExerciseFields
     {
         return {
             id: this.id,
+            syncId: this.syncId,
             name: this.name,
             description: this.description,
             metric: this.metric,

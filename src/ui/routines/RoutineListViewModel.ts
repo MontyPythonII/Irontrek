@@ -47,8 +47,9 @@ export class RoutineListViewModel implements Disposable
         return this.repository.deleteRoutine(routine.id);
     }
 
+    // A copy gets its own sync id so a re-shared plan only ever updates the original.
     async duplicate(routine : Routine) : Promise<void>
     {
-        await this.repository.saveRoutine(routine.copy({ id: 0, name: `${routine.name} (copy)` }));
+        await this.repository.saveRoutine(routine.copy({ id: 0, syncId: '', name: `${routine.name} (copy)` }));
     }
 }

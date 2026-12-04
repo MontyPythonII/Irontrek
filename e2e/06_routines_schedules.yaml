@@ -3,6 +3,7 @@ appId: io.github.montypythonii.irontrek.rn
 name: Routine and schedule editors
 ---
 - runFlow: subflows/launch_fresh.yaml
+- runFlow: subflows/load_sample.yaml
 - tapOn:
     id: "tab-Routines"
 - tapOn:

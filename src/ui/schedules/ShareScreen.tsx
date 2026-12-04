@@ -5,6 +5,7 @@ import { LayoutChangeEvent, Platform, ScrollView, Share, StyleSheet, View } from
 import { Button, Text } from 'react-native-paper';
 import { useAppContainer, useObservable, useViewModel } from '../common/AppContext';
 import { AppCard, EmptyState, LoadingBox } from '../components/Common';
+import { ToggleRow } from '../components/Forms';
 import { QrCodeView } from '../components/QrCodeView';
 import { ScreenScaffold, useSnackbar } from '../components/ScreenScaffold';
 import { RootParamList, useAppNavigation } from '../navigation/Routes';
@@ -17,7 +18,7 @@ const MONOSPACE = Platform.OS === 'ios' ? 'Menlo' : 'monospace';
 
 /*
  * ShareScreen
- * Shows a routine or schedule as a QR code and a copyable share code, with a system share action so it can be sent to another phone.
+ * Shows a routine or schedule as a QR code and a copyable share code, with a system share action so it can be sent to another phone. A schedule can optionally include the sender's progress.
  */
 export function ShareScreen() : React.JSX.Element
 {
@@ -61,7 +62,18 @@ export function ShareScreen() : React.JSX.Element
         return (
             <ScrollView contentContainerStyle={styles.content}>
                 <Text variant="headlineSmall" style={styles.centerText}>{state.title}</Text>
-                <Text variant="bodyMedium" style={{ color: theme.colors.onSurfaceVariant }}>{state.summary}</Text>
+                <Text variant="bodyMedium" style={{ color: theme.colors.onSurfaceVariant }} testID="shareSummary">{state.summary}</Text>
+                {state.canIncludeProgress ? (
+                    <AppCard style={styles.fullWidth} padding={12}>
+                        <ToggleRow
+                            title="Include my progress"
+                            subtitle="Adds your logged sets and workout calendar so they can carry on from where you are. Codes with history are usually too large for a QR code."
+                            checked={state.includeProgress}
+                            onCheckedChange={(value) => void viewModel.setIncludeProgress(value)}
+                            testID="includeProgressToggle"
+                        />
+                    </AppCard>
+                ) : null}
                 {state.qr != null ? (
                     <>
                         <View
@@ -76,8 +88,13 @@ export function ShareScreen() : React.JSX.Element
                     </>
                 ) : null}
                 {state.qrTooLarge ? (
-                    <Text variant="bodyMedium" style={[styles.centerText, { color: theme.colors.onSurfaceVariant }]}>
-                        This plan is too large for a QR code. Send the code below instead.
+                    <Text variant="bodyMedium" style={[styles.centerText, { color: theme.colors.onSurfaceVariant }]} testID="qrTooLarge">
+                        {state.includeProgress ? 'This plan with its history is too large for a QR code. Send the code below instead.' : 'This plan is too large for a QR code. Send the code below instead.'}
+                    </Text>
+                ) : null}
+                {state.canIncludeProgress ? (
+                    <Text variant="bodySmall" style={[styles.centerText, { color: theme.colors.onSurfaceVariant }]}>
+                        Changed this schedule since you last shared it? Share it again: importing it on their phone updates their copy without overwriting their own weights, reps or edits.
                     </Text>
                 ) : null}
                 <View style={styles.buttons}>

@@ -1,9 +1,10 @@
+import { planScheduleUpdate, ScheduleUpdatePlan, ScheduleUpdateSummary } from '../../domain/logic/ScheduleSync';
 import * as UnitConversion from '../../domain/logic/UnitConversion';
 import { Exercise, ExerciseSet } from '../../domain/model/Exercise';
 import { LocalDate } from '../../domain/model/LocalDate';
 import { Routine, RoutineSlot } from '../../domain/model/Routine';
 import { Schedule } from '../../domain/model/Schedule';
-import { ProgressEntry, ProgressSummary, SparklinePoint, WorkoutCompletion } from '../../domain/model/Tracking';
+import { ProgressEntry, ProgressSummary, ScheduleHistory, SparklinePoint, WorkoutCompletion } from '../../domain/model/Tracking';
 import { CompletionStatus, DistanceUnit, WeightUnit } from '../../domain/model/Units';
 import { AppDatabase } from '../db/AppDatabase';
 import {
@@ -24,9 +25,10 @@ import {
     routineToDomain,
     scheduleToDomain
 } from '../db/Mappers';
-import { TableName } from '../db/Schema';
+import { NEW_SYNC_ID_SQL, TableName } from '../db/Schema';
 import { SqlExecutor, SqlParams, toSqlBoolean } from '../db/SqlDriver';
 import { Observable } from '../Observable';
+import { scheduleFromText, scheduleToJson, SharedHistory } from '../share/ShareCodec';
 
 const EXERCISE_TABLES : readonly TableName[] = ['exercises', 'exercise_sets'];
 const ROUTINE_TABLES : readonly TableName[] = ['routines', 'routine_exercises', ...EXERCISE_TABLES];
@@ -35,6 +37,26 @@ const PROGRESS_TABLES : readonly TableName[] = ['exercise_progress', 'progress_s
 const ALL_TABLES : readonly TableName[] = [...SCHEDULE_TABLES, ...PROGRESS_TABLES, 'workout_sessions', 'workout_completions'];
 
 const BY_NAME : string = 'ORDER BY name COLLATE NOCASE ASC';
+
+// A new row keeps the sync id it arrived with (an import or restore) or gets a fresh one; an update never clears an existing id, because editors build their models without one.
+const INSERT_SYNC_ID : string = `COALESCE(NULLIF(?, ''), ${NEW_SYNC_ID_SQL})`;
+const KEEP_SYNC_ID : string = 'COALESCE(NULLIF(?, \'\'), syncId)';
+
+/*
+ * ScheduleImportOptions
+ * How a shared schedule is stored: whether it becomes the active plan, the sender's history to attach, and whether it stays linked to the sender's copy so a later share can update it. An unlinked import gets fresh sync ids so it can never be mistaken for the linked copy.
+ */
+export interface ScheduleImportOptions
+{
+    readonly activate : boolean;
+    readonly history? : SharedHistory | null;
+    readonly linked? : boolean;
+}
+
+function placeholders(values : readonly unknown[]) : string
+{
+    return values.map(() => '?').join(', ');
+}
 
 interface SparklineRow
 {
@@ -403,16 +425,57 @@ export class WorkoutRepository
 
     // --- Import helpers ---
 
-    // Persists a routine whose exercises are not yet stored, creating every option as a fresh exercise row.
+    // Persists a routine whose exercises are not yet stored, creating every option as a fresh exercise row (one per sync id, so an exercise used twice stays one exercise).
     importRoutine(routine : Routine) : Promise<number>
     {
-        return this.db.write(ROUTINE_TABLES, (sql) => this.importRoutineTx(sql, routine));
+        return this.db.write(ROUTINE_TABLES, (sql) => this.importRoutineTx(sql, routine, new Map(), true));
     }
 
-    // Persists a shared schedule, creating its routines (deduplicated by structural identity within the payload) and exercises as new rows.
-    importSchedule(schedule : Schedule, activate : boolean) : Promise<number>
+    // Persists a shared schedule as new rows: routines deduplicated by sync id (structural identity for legacy codes), exercises by sync id, and the sender's history attached when the code carries it.
+    importSchedule(schedule : Schedule, options : ScheduleImportOptions) : Promise<number>
     {
-        return this.db.write(SCHEDULE_TABLES, (sql) => this.importScheduleTx(sql, schedule, activate));
+        return this.db.write([...SCHEDULE_TABLES, ...PROGRESS_TABLES, 'workout_completions'], (sql) => this.importScheduleTx(sql, schedule, options));
+    }
+
+    // The copy of a shared schedule this phone already holds, so a re-scanned code can update it instead of adding a duplicate.
+    findScheduleBySyncId(syncId : string) : Promise<Schedule | null>
+    {
+        if (syncId.length === 0)
+        {
+            return Promise.resolve(null);
+        }
+        return this.db.read(async (sql) => (await this.loadSchedules(sql, 'syncId = ?', [syncId], 'ORDER BY id ASC'))[0] ?? null);
+    }
+
+    // Merges a re-shared schedule into the linked copy in one transaction (see ScheduleSync for the rules) and remembers it as the new base for the next update.
+    updateSharedSchedule(scheduleId : number, incoming : Schedule) : Promise<ScheduleUpdateSummary>
+    {
+        return this.db.write(SCHEDULE_TABLES, async (sql) =>
+        {
+            const local = (await this.loadSchedules(sql, 'id = ?', [scheduleId]))[0];
+            if (local == null)
+            {
+                throw new Error('Schedule not found');
+            }
+            const row = await sql.first<{ syncBase : string | null }>('SELECT syncBase FROM schedules WHERE id = ?', [scheduleId]);
+            const base = row?.syncBase == null ? null : scheduleFromText(row.syncBase, LocalDate.now(this.clock));
+            const library = { exercises: await this.loadExercises(sql, '1', []), routines: await this.loadRoutines(sql, '1', []) };
+            const plan = planScheduleUpdate(local, incoming, base, library);
+            await this.applyUpdatePlanTx(sql, plan);
+            await this.storeSyncBaseTx(sql, scheduleId, incoming);
+            return plan.summary;
+        });
+    }
+
+    // Logged sessions of the schedule's exercises and day outcomes of its routines, for sharing a schedule with progress.
+    getScheduleHistory(schedule : Schedule) : Promise<ScheduleHistory>
+    {
+        const routineIds = schedule.allRoutines.map((routine) => routine.id);
+        const exerciseIds = [...new Set(schedule.allRoutines.flatMap((routine) => routine.allExercises).map((exercise) => exercise.id))];
+        return this.db.read(async (sql) => ({
+            progress: exerciseIds.length === 0 ? [] : await this.loadProgress(sql, `exerciseId IN (${placeholders(exerciseIds)})`, exerciseIds, 'ORDER BY completedAt ASC'),
+            completions: routineIds.length === 0 ? [] : await this.loadCompletions(sql, `routineId IN (${placeholders(routineIds)})`, routineIds)
+        }));
     }
 
     // --- Whole-database snapshot for backup ---
@@ -520,16 +583,16 @@ export class WorkoutRepository
         if (exercise.id === 0)
         {
             const result = await sql.run(
-                'INSERT INTO exercises (name, description, metric, uniformSets, barExercise, weightUnit, distanceUnit, restSeconds, repRangeMin, repRangeMax, createdAt) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-                [...columns, this.clock()]
+                `INSERT INTO exercises (name, description, metric, uniformSets, barExercise, weightUnit, distanceUnit, restSeconds, repRangeMin, repRangeMax, syncId, createdAt) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ${INSERT_SYNC_ID}, ?)`,
+                [...columns, exercise.syncId, this.clock()]
             );
             id = result.lastInsertRowId;
         }
         else
         {
             await sql.run(
-                'UPDATE exercises SET name = ?, description = ?, metric = ?, uniformSets = ?, barExercise = ?, weightUnit = ?, distanceUnit = ?, restSeconds = ?, repRangeMin = ?, repRangeMax = ? WHERE id = ?',
-                [...columns, exercise.id]
+                `UPDATE exercises SET name = ?, description = ?, metric = ?, uniformSets = ?, barExercise = ?, weightUnit = ?, distanceUnit = ?, restSeconds = ?, repRangeMin = ?, repRangeMax = ?, syncId = ${KEEP_SYNC_ID} WHERE id = ?`,
+                [...columns, exercise.syncId, exercise.id]
             );
             await sql.run('DELETE FROM exercise_sets WHERE exerciseId = ?', [exercise.id]);
             id = exercise.id;
@@ -552,12 +615,15 @@ export class WorkoutRepository
         let id : number;
         if (routine.id === 0)
         {
-            const result = await sql.run('INSERT INTO routines (name, description, createdAt) VALUES (?, ?, ?)', [routine.name.trim(), routine.description.trim(), this.clock()]);
+            const result = await sql.run(
+                `INSERT INTO routines (name, description, syncId, createdAt) VALUES (?, ?, ${INSERT_SYNC_ID}, ?)`,
+                [routine.name.trim(), routine.description.trim(), routine.syncId, this.clock()]
+            );
             id = result.lastInsertRowId;
         }
         else
         {
-            await sql.run('UPDATE routines SET name = ?, description = ? WHERE id = ?', [routine.name.trim(), routine.description.trim(), routine.id]);
+            await sql.run(`UPDATE routines SET name = ?, description = ?, syncId = ${KEEP_SYNC_ID} WHERE id = ?`, [routine.name.trim(), routine.description.trim(), routine.syncId, routine.id]);
             await sql.run('DELETE FROM routine_exercises WHERE routineId = ?', [routine.id]);
             id = routine.id;
         }
@@ -581,12 +647,15 @@ export class WorkoutRepository
         const columns = [schedule.name.trim(), toSqlBoolean(schedule.isActive), schedule.startDate.toString(), schedule.endDate?.toString() ?? null];
         if (schedule.id === 0)
         {
-            const result = await sql.run('INSERT INTO schedules (name, isActive, startDate, endDate, createdAt) VALUES (?, ?, ?, ?, ?)', [...columns, this.clock()]);
+            const result = await sql.run(
+                `INSERT INTO schedules (name, isActive, startDate, endDate, syncId, createdAt) VALUES (?, ?, ?, ?, ${INSERT_SYNC_ID}, ?)`,
+                [...columns, schedule.syncId, this.clock()]
+            );
             id = result.lastInsertRowId;
         }
         else
         {
-            await sql.run('UPDATE schedules SET name = ?, isActive = ?, startDate = ?, endDate = ? WHERE id = ?', [...columns, schedule.id]);
+            await sql.run(`UPDATE schedules SET name = ?, isActive = ?, startDate = ?, endDate = ?, syncId = ${KEEP_SYNC_ID} WHERE id = ?`, [...columns, schedule.syncId, schedule.id]);
             await sql.run('DELETE FROM schedule_routines WHERE scheduleId = ?', [schedule.id]);
             id = schedule.id;
         }
@@ -605,7 +674,8 @@ export class WorkoutRepository
         return id;
     }
 
-    private async recordCompletionTx(sql : SqlExecutor, date : LocalDate, scheduleId : number | null, routineId : number | null, routineName : string, status : CompletionStatus) : Promise<void>
+    // completedAt defaults to now; imported history passes the sender's original time.
+    private async recordCompletionTx(sql : SqlExecutor, date : LocalDate, scheduleId : number | null, routineId : number | null, routineName : string, status : CompletionStatus, completedAt? : number) : Promise<void>
     {
         const key = date.toString();
         // A routine is matched by id when it still exists, otherwise by its name snapshot, so re-submitting replaces instead of duplicating.
@@ -613,7 +683,7 @@ export class WorkoutRepository
             'SELECT * FROM workout_completions WHERE dateKey = ? AND ((? IS NOT NULL AND routineId = ?) OR (? IS NULL AND routineId IS NULL AND routineName = ?)) LIMIT 1',
             [key, routineId, routineId, routineId, routineName]
         );
-        const now = this.clock();
+        const now = completedAt ?? this.clock();
         if (existing == null)
         {
             await sql.run(
@@ -642,7 +712,8 @@ export class WorkoutRepository
         return id;
     }
 
-    private async importRoutineTx(sql : SqlExecutor, routine : Routine) : Promise<number>
+    // exerciseIds maps sync ids already stored by this import to their rows; an unlinked import drops the sender's sync ids so storage assigns fresh ones.
+    private async importRoutineTx(sql : SqlExecutor, routine : Routine, exerciseIds : Map<string, number>, linked : boolean) : Promise<number>
     {
         const slots : RoutineSlot[] = [];
         for (const slot of routine.slots)
@@ -650,16 +721,27 @@ export class WorkoutRepository
             const stored : Exercise[] = [];
             for (const option of slot.options)
             {
-                const id = await this.saveExerciseTx(sql, option.copy({ id: 0 }));
+                let id = option.syncId.length > 0 ? exerciseIds.get(option.syncId) : undefined;
+                if (id == null)
+                {
+                    id = await this.saveExerciseTx(sql, option.copy({ id: 0, syncId: linked ? option.syncId : '' }));
+                    if (option.syncId.length > 0)
+                    {
+                        exerciseIds.set(option.syncId, id);
+                    }
+                }
                 stored.push(option.copy({ id }));
             }
             slots.push(new RoutineSlot(stored, slot.safePreferredIndex));
         }
-        return this.saveRoutineTx(sql, routine.copy({ id: 0, slots }));
+        return this.saveRoutineTx(sql, routine.copy({ id: 0, syncId: linked ? routine.syncId : '', slots }));
     }
 
-    private async importScheduleTx(sql : SqlExecutor, schedule : Schedule, activate : boolean) : Promise<number>
+    private async importScheduleTx(sql : SqlExecutor, schedule : Schedule, options : ScheduleImportOptions) : Promise<number>
     {
+        const linked = options.linked ?? true;
+        const exerciseIds = new Map<string, number>();
+        const routineIds = new Map<string, number>();
         const storedByKey = new Map<string, Routine>();
         const week : Routine[][] = [];
         for (const day of schedule.days)
@@ -667,19 +749,85 @@ export class WorkoutRepository
             const stored : Routine[] = [];
             for (const routine of day)
             {
-                const key = JSON.stringify(routine);
+                const key = routine.syncId.length > 0 ? routine.syncId : JSON.stringify(routine);
                 let persisted = storedByKey.get(key);
                 if (persisted == null)
                 {
-                    const id = await this.importRoutineTx(sql, routine);
+                    const id = await this.importRoutineTx(sql, routine, exerciseIds, linked);
                     persisted = routine.copy({ id });
                     storedByKey.set(key, persisted);
+                    if (routine.syncId.length > 0)
+                    {
+                        routineIds.set(routine.syncId, id);
+                    }
                 }
                 stored.push(persisted);
             }
             week.push(stored);
         }
-        return this.saveScheduleTx(sql, schedule.copy({ id: 0, isActive: activate, days: week }));
+        const scheduleId = await this.saveScheduleTx(sql, schedule.copy({ id: 0, syncId: linked ? schedule.syncId : '', isActive: options.activate, days: week }));
+        if (linked && schedule.syncId.length > 0)
+        {
+            await this.storeSyncBaseTx(sql, scheduleId, schedule);
+        }
+        if (options.history != null)
+        {
+            await this.importHistoryTx(sql, options.history, scheduleId, exerciseIds, routineIds);
+        }
+        return scheduleId;
+    }
+
+    // Reattaches the sender's sessions and day outcomes to the rows this import created; anything naming an item that was not imported is dropped.
+    private async importHistoryTx(sql : SqlExecutor, history : SharedHistory, scheduleId : number, exerciseIds : ReadonlyMap<string, number>, routineIds : ReadonlyMap<string, number>) : Promise<void>
+    {
+        for (const shared of history.progress)
+        {
+            const exerciseId = exerciseIds.get(shared.exerciseSyncId);
+            if (exerciseId == null)
+            {
+                continue;
+            }
+            const routineId = shared.routineSyncId == null ? null : (routineIds.get(shared.routineSyncId) ?? null);
+            await this.recordProgressTx(sql, shared.entry.copy({ id: 0, exerciseId, routineId, scheduleId: routineId == null ? null : scheduleId }));
+        }
+        for (const shared of history.completions)
+        {
+            const routineId = routineIds.get(shared.routineSyncId);
+            if (routineId != null)
+            {
+                const completion = shared.completion;
+                await this.recordCompletionTx(sql, completion.date, scheduleId, routineId, completion.routineName, completion.status, completion.completedAt);
+            }
+        }
+    }
+
+    // The version just received becomes what the next update is compared against.
+    private async storeSyncBaseTx(sql : SqlExecutor, scheduleId : number, received : Schedule) : Promise<void>
+    {
+        await sql.run('UPDATE schedules SET syncBase = ? WHERE id = ?', [JSON.stringify(scheduleToJson(received)), scheduleId]);
+    }
+
+    // New items are stored first so the routines and days that reference them, matched by object identity, can be given their new ids.
+    private async applyUpdatePlanTx(sql : SqlExecutor, plan : ScheduleUpdatePlan) : Promise<void>
+    {
+        const exerciseIds = new Map<Exercise, number>();
+        for (const exercise of plan.newExercises)
+        {
+            exerciseIds.set(exercise, await this.saveExerciseTx(sql, exercise));
+        }
+        for (const exercise of plan.changedExercises)
+        {
+            await this.saveExerciseTx(sql, exercise);
+        }
+        const stored = (exercise : Exercise) : Exercise => exercise.id !== 0 ? exercise : exercise.copy({ id: exerciseIds.get(exercise) as number });
+        const routineIds = new Map<Routine, number>();
+        for (const routine of [...plan.newRoutines, ...plan.changedRoutines])
+        {
+            const slots = routine.slots.map((slot) => new RoutineSlot(slot.options.map(stored), slot.safePreferredIndex));
+            routineIds.set(routine, await this.saveRoutineTx(sql, routine.copy({ slots })));
+        }
+        const days = plan.schedule.days.map((day) => day.map((routine) => routine.id !== 0 ? routine : routine.copy({ id: routineIds.get(routine) as number })));
+        await this.saveScheduleTx(sql, plan.schedule.copy({ days }));
     }
 
     private async deleteEverythingTx(sql : SqlExecutor) : Promise<void>

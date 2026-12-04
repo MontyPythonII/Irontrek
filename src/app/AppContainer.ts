@@ -17,7 +17,7 @@ export class AppContainer
     {
     }
 
-    // Opens storage and runs the one-time startup housekeeping before the first screen renders, so the sample plan is already there on a fresh install.
+    // Opens storage and runs the startup housekeeping before the first screen renders, so no stale paused session is offered for resume.
     static async create() : Promise<AppContainer>
     {
         const executor = await ExpoSqlExecutor.open(DATABASE_NAME);

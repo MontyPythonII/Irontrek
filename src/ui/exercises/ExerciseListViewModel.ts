@@ -73,9 +73,10 @@ export class ExerciseListViewModel implements Disposable
         return this.repository.deleteExercise(exercise.id);
     }
 
+    // A copy is a separate exercise, so it gets its own sync id rather than being updated along with the original by a re-shared plan.
     async duplicate(exercise : Exercise) : Promise<void>
     {
-        await this.repository.saveExercise(exercise.copy({ id: 0, name: `${exercise.name} (copy)` }));
+        await this.repository.saveExercise(exercise.copy({ id: 0, syncId: '', name: `${exercise.name} (copy)` }));
     }
 
     clearHistory(exercise : Exercise) : Promise<void>

@@ -1,4 +1,5 @@
 import { isUpToDate, mergeExercise, mergeValue, planScheduleUpdate, ScheduleUpdatePlan } from '../logic/ScheduleSync';
+import { isFirstUpdate } from '../logic/SyncIdAlignment';
 import { Exercise, ExerciseSet, RepRange } from '../model/Exercise';
 import { LocalDate } from '../model/LocalDate';
 import { Routine, RoutineSlot } from '../model/Routine';
@@ -94,10 +95,20 @@ describe('mergeExercise', () =>
         expect(mergeExercise(local, incoming, base).sets.map((set) => set.note)).toEqual(['warm up', 'mine', '']);
     });
 
-    it('leaves the exercise alone when there is no base to compare against', () =>
+    it('takes the sender\'s exercise when there is no base, as long as it was never trained', () =>
     {
-        const local = stored(base, 7);
-        expect(mergeExercise(local, exercise('a', 'Renamed', 200), null)).toBe(local);
+        const merged = mergeExercise(stored(base, 7), exercise('a', 'Renamed', 200).copy({ restSeconds: 45 }), null);
+        expect(merged).toMatchObject({ id: 7, name: 'Renamed', restSeconds: 45 });
+        expect(merged.sets.map((set) => set.weight)).toEqual([200, 200, 200]);
+    });
+
+    it('keeps a trained exercise\'s numbers when there is no base, while the plan follows the sender', () =>
+    {
+        const local = stored(base.copy({ sets: [new ExerciseSet(10, 120), new ExerciseSet(9, 125)] }), 7);
+        const incoming = exercise('a', 'Bench', 110, 3).copy({ restSeconds: 90, repRange: new RepRange(6, 8) });
+        const merged = mergeExercise(local, incoming, null, true);
+        expect(merged.sets).toEqual([new ExerciseSet(10, 120), new ExerciseSet(9, 125), new ExerciseSet(9, 125)]);
+        expect(merged).toMatchObject({ restSeconds: 90, repRange: new RepRange(6, 8) });
     });
 });
 
@@ -192,12 +203,169 @@ describe('planScheduleUpdate', () =>
         expect(planScheduleUpdate(mine, renamed, base).schedule.name).toBe('My plan');
     });
 
-    it('only adds missing items when no base is known', () =>
+    it('takes the sender\'s plan on a first update, keeping everything the recipient has', () =>
     {
         const fly = exercise('b', 'Fly');
-        const plan = planScheduleUpdate(local, schedule({ 0: [routine('r1', 'Push v2', [bench.copy({ restSeconds: 30 }), fly, row])] }, 0, 'Renamed'), null);
+        const plan = planScheduleUpdate(local, schedule({ 0: [routine('r1', 'Push v2', [bench.copy({ restSeconds: 30 }), fly])] }, 0, 'Renamed'), null);
+        const push = routineOn(plan, 0, 'Push v2');
+        expect(slotNames(push)).toEqual(['Bench', 'Fly', 'Row']);
+        expect(push.slots[0].primary.restSeconds).toBe(30);
+        expect(plan.changedExercises.map((item) => item.id)).toEqual([1]);
+        expect(plan.schedule.name).toBe('Renamed');
+        expect(plan.summary).toMatchObject({ exercisesChanged: 1, exercisesAdded: 1, routinesChanged: 1, detailsChanged: true, newlyLinked: false });
+    });
+
+    it('ignores a base saved from a different sender\'s plan', () =>
+    {
+        const otherBase = schedule({ 0: [push] }).copy({ syncId: 'other', name: 'Plan' });
+        const linkedElsewhere = schedule({ 0: [localPush] }, 100, 'My plan').copy({ syncId: 'other' });
+        const plan = planScheduleUpdate(linkedElsewhere, schedule({ 0: [push] }, 0, 'Plan v2'), otherBase);
+        expect(plan.schedule.name).toBe('Plan v2');
+        expect(plan.schedule.syncId).toBe('plan');
+        expect(planScheduleUpdate(linkedElsewhere, schedule({ 0: [push] }, 0, 'Plan v2').copy({ syncId: 'other' }), otherBase).schedule.name).toBe('My plan');
+    });
+});
+
+describe('isFirstUpdate', () =>
+{
+    it('is a merge only when the stored base carries the id the copies are linked by', () =>
+    {
+        expect(isFirstUpdate(null, 'mine', 'theirs')).toBe(true);
+        expect(isFirstUpdate('theirs', 'mine', 'theirs')).toBe(false);
+        expect(isFirstUpdate('older', 'mine', 'theirs')).toBe(true);
+        // A code without ids is linked by the recipient's own id.
+        expect(isFirstUpdate('mine', 'mine', '')).toBe(false);
+    });
+});
+
+describe('Updating a copy that was never linked', () =>
+{
+    // The sender's plan: Push (Bench with longer rest, the new Fly, Row) and Back (Row).
+    const bench = exercise('s-bench', 'Bench', 100).copy({ restSeconds: 120 });
+    const fly = exercise('s-fly', 'Fly', 30);
+    const row = exercise('s-row', 'Row', 80);
+    const incoming = new Schedule({ syncId: 's-plan', name: 'Plan', startDate: start, days: [[routine('s-push', 'Push', [bench, fly, row])], [], [], [routine('s-back', 'Back', [row])], [], [], []] });
+    // The recipient's copy came over separately, so every id differs. Bench was trained up to 120; Row was edited but never trained.
+    const myBench = exercise('l-bench', 'bench ', 120, 3, 1);
+    const myRow = exercise('l-row', 'Row', 90, 3, 2);
+    const myPush = routine('l-push', 'push', [myBench, myRow], 10);
+    const myBack = routine('l-back', 'Back', [myRow], 11);
+    const local = new Schedule({ id: 100, syncId: 'l-plan', name: 'Plan', startDate: start, days: [[myPush], [], [], [myBack], [], [], []] });
+    const trained = { exercises: [], routines: [], trainedExerciseIds: new Set([1]) };
+
+    it('pairs items by name, takes the sender\'s plan, and keeps trained numbers', () =>
+    {
+        const plan = planScheduleUpdate(local, incoming, null, trained);
+        const push = routineOn(plan, 0, 'Push');
+        expect(push.id).toBe(10);
+        expect(slotNames(push)).toEqual(['Bench', 'Fly', 'Row']);
+        expect(push.slots[0].primary).toMatchObject({ id: 1, name: 'Bench', restSeconds: 120 });
+        expect(push.slots[0].primary.sets.map((set) => set.weight)).toEqual([120, 120, 120]);
+        expect(push.slots[2].primary).toMatchObject({ id: 2 });
+        expect(push.slots[2].primary.sets.map((set) => set.weight)).toEqual([80, 80, 80]);
+        expect(routineOn(plan, 3, 'Back').slots[0].primary.id).toBe(2);
+        expect(plan.newExercises.map((item) => item.name)).toEqual(['Fly']);
+        expect(plan.newRoutines).toHaveLength(0);
+        expect(plan.summary).toMatchObject({ exercisesChanged: 2, exercisesAdded: 1, routinesChanged: 1, routinesAdded: 0, assignmentsAdded: 0, newlyLinked: true });
+    });
+
+    it('adopts the sender\'s sync ids so the next update pairs directly', () =>
+    {
+        const plan = planScheduleUpdate(local, incoming, null, trained);
+        expect(plan.schedule.syncId).toBe('s-plan');
+        const push = routineOn(plan, 0, 'Push');
+        expect(push.syncId).toBe('s-push');
+        expect(push.slots.map((slot) => slot.primary.syncId)).toEqual(['s-bench', 's-fly', 's-row']);
+        expect(routineOn(plan, 3, 'Back').syncId).toBe('s-back');
+        // Back only took a new id, but storage still has to write it.
+        expect(plan.changedRoutines.map((item) => item.id).sort()).toEqual([10, 11]);
+        expect(plan.received.syncId).toBe('s-plan');
+
+        const again = planScheduleUpdate(plan.schedule, incoming, plan.received, trained);
+        expect(isUpToDate(again.summary)).toBe(true);
+        expect(again.summary.newlyLinked).toBe(false);
+    });
+
+    it('pairs same-named exercises with the ones in the matching routine', () =>
+    {
+        const heavy = exercise('s-heavy', 'Squat', 200);
+        const light = exercise('s-light', 'Squat', 100);
+        const sender = new Schedule({ syncId: 's-plan', name: 'Plan', startDate: start, days: [[routine('s-a', 'Heavy', [heavy])], [routine('s-b', 'Light', [light])], [], [], [], [], []] });
+        // Listed in the opposite order, so pairing by order alone would swap them.
+        const myLight = routine('l-b', 'Light', [exercise('l-light', 'Squat', 100, 3, 2)], 11);
+        const myHeavy = routine('l-a', 'Heavy', [exercise('l-heavy', 'Squat', 200, 3, 1)], 10);
+        const mine = new Schedule({ id: 100, syncId: 'l-plan', name: 'Plan', startDate: start, days: [[myLight], [myHeavy], [], [], [], [], []] });
+        const plan = planScheduleUpdate(mine, sender, null);
+        expect(routineOn(plan, 1, 'Heavy').slots[0].primary).toMatchObject({ id: 1, syncId: 's-heavy' });
+        expect(routineOn(plan, 0, 'Light').slots[0].primary).toMatchObject({ id: 2, syncId: 's-light' });
+        expect(plan.summary.exercisesChanged).toBe(0);
+    });
+
+    it('does not pair an item the recipient took out under another item\'s name', () =>
+    {
+        const base = new Schedule({ syncId: 's-plan', name: 'Plan', startDate: start, days: [[routine('s-push', 'Push', [bench, row])], [], [], [], [], [], []] });
+        const linkedPush = routine('s-push', 'Push', [stored(bench, 1)], 10);
+        const ownRow = exercise('l-row', 'Row', 60, 3, 5);
+        const mine = new Schedule({ id: 100, syncId: 's-plan', name: 'Plan', startDate: start, days: [[linkedPush], [routine('l-pull', 'Pull', [ownRow], 12)], [], [], [], [], []] });
+        const plan = planScheduleUpdate(mine, base, base);
+        expect(slotNames(routineOn(plan, 0, 'Push'))).toEqual(['Bench']);
+        expect(routineOn(plan, 1, 'Pull').slots[0].primary.syncId).toBe('l-row');
+        expect(plan.summary.newlyLinked).toBe(false);
+        expect(isUpToDate(plan.summary)).toBe(true);
+    });
+});
+
+describe('Updating from a code without sync ids', () =>
+{
+    // The original app writes no ids, and repeats Row in each routine that uses it.
+    const legacy = (item : Exercise) : Exercise => item.copy({ syncId: '' });
+    const row = legacy(exercise('', 'Row', 80));
+    const code = new Schedule({
+        name: 'Plan',
+        startDate: start,
+        days: [[new Routine({ name: 'Push', slots: [RoutineSlot.single(legacy(exercise('', 'Bench', 100))), RoutineSlot.single(legacy(exercise('', 'Fly', 30))), RoutineSlot.single(row)] })], [], [], [new Routine({ name: 'Back', slots: [RoutineSlot.single(row)] })], [], [], []]
+    });
+    const myBench = exercise('l-bench', 'Bench', 100, 3, 1);
+    const myRow = exercise('l-row', 'Row', 80, 3, 2);
+    const local = new Schedule({ id: 100, syncId: 'l-plan', name: 'Plan', startDate: start, days: [[routine('l-push', 'Push', [myBench, myRow], 10)], [], [], [], [], [], []] });
+
+    function counter() : () => string
+    {
+        let next = 0;
+        return () => `new-${++next}`;
+    }
+
+    it('borrows the recipient\'s ids and names new items, so nothing of the recipient\'s is relabelled', () =>
+    {
+        const plan = planScheduleUpdate(local, code, null, { exercises: [], routines: [], newSyncId: counter() });
+        expect(plan.schedule.syncId).toBe('l-plan');
+        expect(plan.summary.newlyLinked).toBe(false);
         expect(slotNames(routineOn(plan, 0, 'Push'))).toEqual(['Bench', 'Fly', 'Row']);
-        expect(plan.changedExercises).toHaveLength(0);
-        expect(plan.schedule.name).toBe('Plan');
+        const back = routineOn(plan, 3, 'Back');
+        expect(back.slots[0].primary.id).toBe(2);
+        expect(plan.newExercises.map((item) => item.name)).toEqual(['Fly']);
+        expect(plan.newRoutines.map((item) => item.name)).toEqual(['Back']);
+        const received = plan.received.days[0][0];
+        expect(plan.received.syncId).toBe('l-plan');
+        expect(received.syncId).toBe('l-push');
+        expect(received.slots.map((slot) => slot.primary.syncId)).toEqual(['l-bench', 'new-2', 'l-row']);
+        expect(plan.received.days[3][0].slots[0].primary.syncId).toBe('l-row');
+    });
+
+    it('finds a renamed item through the last version received, and keeps a removed one removed', () =>
+    {
+        const first = planScheduleUpdate(local, code, null, { exercises: [], routines: [], newSyncId: counter() });
+        // The recipient renames Row and takes Fly out again.
+        const renamed = (item : Exercise) : Exercise => item.syncId === 'l-row' ? item.copy({ name: 'My Row' }) : item;
+        const edited = first.schedule.copy({
+            days: first.schedule.days.map((day) => day.map((item) => item.copy({
+                id: item.id === 0 ? 20 : item.id,
+                slots: item.slots.filter((slot) => slot.primary.name !== 'Fly').map((slot) => new RoutineSlot(slot.options.map(renamed)))
+            })))
+        });
+        const second = planScheduleUpdate(edited, code, first.received, { exercises: [], routines: [], newSyncId: counter() });
+        expect(slotNames(routineOn(second, 0, 'Push'))).toEqual(['Bench', 'My Row']);
+        expect(second.newExercises).toHaveLength(0);
+        expect(isUpToDate(second.summary)).toBe(true);
     });
 });

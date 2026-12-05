@@ -1,24 +1,25 @@
 import { RouteProp, useRoute } from '@react-navigation/native';
 import * as Clipboard from 'expo-clipboard';
-import React, { useEffect } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Platform, ScrollView, StyleSheet, View } from 'react-native';
 import { Button, Checkbox, HelperText, RadioButton, Text, TextInput, TouchableRipple } from 'react-native-paper';
 import { DayIndex } from '../../domain/model/Schedule';
 import { useAppContainer, useObservable, useViewModel } from '../common/AppContext';
 import { pickTextDocument } from '../common/Documents';
 import { AppCard, ChipRow, SectionLabel } from '../components/Common';
+import { AppDialog } from '../components/Dialogs';
 import { ScreenScaffold } from '../components/ScreenScaffold';
 import { RootParamList, useAppNavigation } from '../navigation/Routes';
 import { useAppTheme } from '../theme/AppTheme';
 import { AppIcons } from '../theme/Icons';
 import * as Formatters from '../../domain/logic/Formatters';
-import { ImportUiState, ImportViewModel, initialImportState, sessionCount } from './ImportViewModel';
+import { ImportUiState, ImportViewModel, initialImportState, ScheduleChoice, sessionCount, UpdateTarget } from './ImportViewModel';
 
 const MONOSPACE = Platform.OS === 'ios' ? 'Menlo' : 'monospace';
 
 /*
  * ImportScreen
- * Paste, scan or open a share code, preview what it contains, and import it, or update the copy this phone already holds of a shared schedule.
+ * Paste, scan or open a share code, preview what it contains, and import it, or update one of this phone's schedules with it (the linked copy, a same-named one, or one the user picks).
  */
 export function ImportScreen() : React.JSX.Element
 {
@@ -28,6 +29,7 @@ export function ImportScreen() : React.JSX.Element
     const viewModel = useViewModel(() => new ImportViewModel(container.repository, route.params?.code ?? ''));
     const state = useObservable(viewModel.state, initialImportState());
     const theme = useAppTheme();
+    const [picking, setPicking] = useState<boolean>(false);
     const scanned = route.params?.scanned;
 
     // The scanner hands its result back through this screen's params; consume it once so a re-render does not re-apply it.
@@ -69,7 +71,7 @@ export function ImportScreen() : React.JSX.Element
         <ScreenScaffold title="Import" onBack={() => navigation.goBack()} insetBottom testID="importScreen">
             <ScrollView contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
                 <Text variant="bodyMedium" style={{ color: theme.colors.onSurfaceVariant }}>
-                    Paste a share code from another Iron Trek user. A new plan is added alongside yours. Scanning a schedule you already have updates your copy instead, keeping your own weights, reps and edits.
+                    Paste a share code from another Iron Trek user. A new plan is added alongside yours. Scanning a schedule you already have updates your copy instead, keeping your weights, reps and history.
                 </Text>
                 <View>
                     <TextInput
@@ -94,7 +96,9 @@ export function ImportScreen() : React.JSX.Element
                     <>
                         <SectionLabel text="Preview" />
                         <Preview state={state} onToggleActivate={() => viewModel.setActivateSchedule(!state.activateSchedule)} />
-                        {state.linked != null ? <LinkedChoice state={state} onChoose={(update) => viewModel.setUpdateExisting(update)} /> : null}
+                        {state.payload.kind === 'schedule' && state.choices.length > 0 ? (
+                            <UpdateChoice state={state} onChoose={(update) => viewModel.setUpdateExisting(update)} onPickTarget={() => setPicking(true)} />
+                        ) : null}
                         <Button mode="contained" onPress={() => void viewModel.import()} disabled={state.importing || state.importedMessage != null} testID="importButton">
                             {importButtonLabel(state)}
                         </Button>
@@ -107,13 +111,25 @@ export function ImportScreen() : React.JSX.Element
                     </>
                 ) : null}
             </ScrollView>
+            {picking ? (
+                <TargetPickerDialog
+                    choices={state.choices}
+                    selectedId={state.target?.id ?? null}
+                    onPick={(scheduleId) =>
+                    {
+                        setPicking(false);
+                        void viewModel.chooseTarget(scheduleId);
+                    }}
+                    onDismiss={() => setPicking(false)}
+                />
+            ) : null}
         </ScreenScaffold>
     );
 }
 
 function importButtonLabel(state : ImportUiState) : string
 {
-    const updating = state.linked != null && state.updateExisting;
+    const updating = state.target != null && state.updateExisting;
     if (state.importedMessage != null)
     {
         return updating ? 'Updated' : 'Imported';
@@ -121,21 +137,44 @@ function importButtonLabel(state : ImportUiState) : string
     return updating ? 'Update my copy' : 'Import';
 }
 
-// Offered only when the scanned schedule is one this phone already received, so a re-share from the same person lands on the existing copy by default.
-function LinkedChoice({ state, onChoose } : { state : ImportUiState; onChoose : (update : boolean) => void }) : React.JSX.Element
+const MERGE_DETAIL : string = 'Adds new exercises and routines and applies the sender\'s plan changes. Your weights, reps, history and own edits stay as they are.';
+const FIRST_UPDATE_DETAIL : string = 'Takes the sender\'s plan: names, sets, rest times, rep ranges, and new exercises and routines. Exercises you have trained keep your weights and reps. Nothing is removed and your history stays.';
+
+function targetTitle(target : UpdateTarget | null) : string
+{
+    if (target == null)
+    {
+        return 'Already have this schedule under another name?';
+    }
+    switch (target.match)
+    {
+        case 'linked':
+            return `You already have "${target.name}"`;
+        case 'name':
+            return `You have a schedule named "${target.name}"`;
+        case 'chosen':
+            return `Update "${target.name}"?`;
+    }
+}
+
+// Lands on the linked copy, else a same-named one, by default; any other schedule can be picked, which is how a renamed copy gets updated.
+function UpdateChoice({ state, onChoose, onPickTarget } : { state : ImportUiState; onChoose : (update : boolean) => void; onPickTarget : () => void }) : React.JSX.Element
 {
     const theme = useAppTheme();
-    const options : { update : boolean; title : string; detail : string; testID : string }[] = [
-        { update: true, title: 'Update my copy', detail: 'Adds new exercises and routines and applies the sender\'s plan changes. Your weights, reps, history and own edits stay as they are.', testID: 'importModeUpdate' },
-        { update: false, title: 'Import as a new copy', detail: 'Adds a separate schedule and leaves your current copy untouched.', testID: 'importModeCopy' }
+    const target = state.target;
+    const updating = target != null && state.updateExisting;
+    const updateDetail = target == null ? 'Pick which of your schedules to update.' : (target.firstUpdate ? FIRST_UPDATE_DETAIL : MERGE_DETAIL);
+    const options : { update : boolean; title : string; detail : string; testID : string; onPress : () => void }[] = [
+        { update: true, title: target == null ? 'Update one of my schedules' : 'Update my copy', detail: updateDetail, testID: 'importModeUpdate', onPress: target == null ? onPickTarget : () => onChoose(true) },
+        { update: false, title: 'Import as a new copy', detail: 'Adds a separate schedule and leaves yours untouched.', testID: 'importModeCopy', onPress: () => onChoose(false) }
     ];
     return (
         <AppCard testID="linkedSchedule">
-            <Text variant="titleSmall">{`You already have "${state.linked?.name ?? ''}"`}</Text>
+            <Text variant="titleSmall" testID="updateTargetTitle">{targetTitle(target)}</Text>
             {options.map((option) => (
-                <TouchableRipple key={option.testID} onPress={() => onChoose(option.update)} style={styles.choiceRow} testID={option.testID}>
+                <TouchableRipple key={option.testID} onPress={option.onPress} style={styles.choiceRow} testID={option.testID}>
                     <View style={styles.row}>
-                        <RadioButton.Android value={option.testID} status={state.updateExisting === option.update ? 'checked' : 'unchecked'} onPress={() => onChoose(option.update)} />
+                        <RadioButton.Android value={option.testID} status={updating === option.update ? 'checked' : 'unchecked'} onPress={option.onPress} />
                         <View style={styles.choiceText}>
                             <Text variant="bodyLarge">{option.title}</Text>
                             <Text variant="bodySmall" style={{ color: theme.colors.onSurfaceVariant }}>{option.detail}</Text>
@@ -143,7 +182,29 @@ function LinkedChoice({ state, onChoose } : { state : ImportUiState; onChoose : 
                     </View>
                 </TouchableRipple>
             ))}
+            {target != null ? (
+                <View style={styles.targetRow}>
+                    <Text variant="bodyMedium" style={[styles.choiceText, { color: theme.colors.onSurfaceVariant }]} testID="updateTargetName">{`Updates: ${target.name}`}</Text>
+                    <Button mode="text" onPress={onPickTarget} testID="changeTarget">Change</Button>
+                </View>
+            ) : null}
         </AppCard>
+    );
+}
+
+function TargetPickerDialog({ choices, selectedId, onPick, onDismiss } : { choices : readonly ScheduleChoice[]; selectedId : number | null; onPick : (scheduleId : number) => void; onDismiss : () => void }) : React.JSX.Element
+{
+    return (
+        <AppDialog title="Schedule to update" onDismiss={onDismiss} scrollable testID="targetPicker" actions={<Button onPress={onDismiss}>Cancel</Button>}>
+            {choices.map((choice) => (
+                <TouchableRipple key={choice.id} onPress={() => onPick(choice.id)} style={styles.pickerRow} testID={`targetOption-${choice.name}`}>
+                    <View style={styles.row}>
+                        <RadioButton.Android value={String(choice.id)} status={choice.id === selectedId ? 'checked' : 'unchecked'} onPress={() => onPick(choice.id)} />
+                        <Text variant="bodyLarge" style={styles.choiceText}>{choice.name}</Text>
+                    </View>
+                </TouchableRipple>
+            ))}
+        </AppDialog>
     );
 }
 
@@ -170,7 +231,7 @@ function Preview({ state, onToggleActivate } : { state : ImportUiState; onToggle
     }
     const schedule = payload.schedule;
     const sessions = sessionCount(payload);
-    const updating = state.linked != null && state.updateExisting;
+    const updating = state.target != null && state.updateExisting;
     return (
         <AppCard testID="importPreview">
             <Text variant="titleMedium">{schedule.name}</Text>
@@ -205,5 +266,7 @@ const styles = StyleSheet.create({
     activateRow: { marginTop: 8 },
     historyLine: { marginTop: 8 },
     choiceRow: { marginTop: 8, paddingVertical: 4 },
-    choiceText: { flex: 1, paddingRight: 8 }
+    choiceText: { flex: 1, paddingRight: 8 },
+    targetRow: { flexDirection: 'row', alignItems: 'center', marginTop: 4, paddingLeft: 8 },
+    pickerRow: { paddingHorizontal: 16, paddingVertical: 4 }
 });

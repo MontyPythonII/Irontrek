@@ -379,7 +379,7 @@ describe('Sharing', () =>
         };
 
         const first = await scan(ShareCodec.encodeSchedule(plan, { progress: [entry(1, 1, 500, [new ExerciseSet(5, 225)])], completions: [] }));
-        expect(first.current.linked).toBeNull();
+        expect(first.current.target).toBeNull();
         await first.import();
         expect(first.current.importedMessage).toBe('Imported schedule "Plan" with 1 exercise log');
         expect(await env.repository.getAllProgress()).toHaveLength(1);
@@ -388,7 +388,7 @@ describe('Sharing', () =>
         const arms = new Routine({ syncId: '00000000000000b2', name: 'Arms', slots: [RoutineSlot.single(curl)] });
         const changed = ShareCodec.encodeSchedule(plan.copy({ days: plan.days.map((day, index) => index === 2 ? [arms] : day) }));
         const update = await scan(changed);
-        expect(update.current.linked?.name).toBe('Plan');
+        expect(update.current.target).toMatchObject({ name: 'Plan', match: 'linked', firstUpdate: false });
         expect(update.current.updateExisting).toBe(true);
         await update.import();
         expect(update.current.importedMessage).toBe('Updated "Plan": 1 exercise added, 1 routine added, weekly plan updated');
@@ -405,6 +405,59 @@ describe('Sharing', () =>
         await copy.import();
         expect(copy.current.importedMessage).toBe('Imported schedule "Plan"');
         expect(await env.repository.getAllSchedules()).toHaveLength(2);
+    });
+
+    it('offers a same-named schedule that was never linked, or any other one the user picks', async () =>
+    {
+        const squat = await saveExercise('Squat', 225);
+        const curl = await saveExercise('Curl', 30);
+        const mineId = await env.repository.saveSchedule(new Schedule({ name: 'Plan', startDate: today, days: [[await saveRoutine('Legs', [squat])], [], [], [], [], [], []] }));
+        const otherId = await env.repository.saveSchedule(new Schedule({ name: 'Other', startDate: today, days: [[], [await saveRoutine('Arms', [curl])], [], [], [], [], []] }));
+        // The same plan written on another phone: its own ids, plus Press.
+        const press = Exercise.uniform({ name: 'Press', sets: 3, value: 8, weight: 95 }).copy({ syncId: '00000000000000a8' });
+        const legs = new Routine({ syncId: '00000000000000b9', name: 'Legs', slots: [RoutineSlot.single(squat.copy({ id: 0, syncId: '00000000000000a9' })), RoutineSlot.single(press)] });
+        const code = ShareCodec.encodeSchedule(new Schedule({ syncId: '00000000000000c9', name: 'Plan', startDate: today, days: [[legs], [], [], [], [], [], []] }));
+
+        const importer = new ImportViewModel(env.repository, code, () => today);
+        const state = await until(() => importer.current, (value) => value.payload != null);
+        expect(state.target).toEqual({ id: mineId, name: 'Plan', match: 'name', firstUpdate: true });
+        expect(state.choices.map((choice) => choice.id).sort()).toEqual([mineId, otherId].sort());
+        expect(state.linkedCopyId).toBeNull();
+        expect(state.updateExisting).toBe(true);
+
+        importer.setUpdateExisting(false);
+        await importer.chooseTarget(otherId);
+        expect(importer.current.target).toEqual({ id: otherId, name: 'Other', match: 'chosen', firstUpdate: true });
+        expect(importer.current.updateExisting).toBe(true);
+        await importer.chooseTarget(mineId);
+        await importer.import();
+        expect(importer.current.importedMessage).toBe('Updated "Plan": 1 exercise added, 1 routine updated');
+        const updated = (await env.repository.getSchedule(mineId)) as Schedule;
+        expect(updated.days[0][0].slots.map((slot) => slot.primary.name)).toEqual(['Squat', 'Press']);
+        expect(updated.days[0][0].slots[0].primary.id).toBe(squat.id);
+        expect(await env.repository.getAllSchedules()).toHaveLength(2);
+
+        const rescan = new ImportViewModel(env.repository, code, () => today);
+        expect((await until(() => rescan.current, (value) => value.payload != null)).target).toEqual({ id: mineId, name: 'Plan', match: 'linked', firstUpdate: false });
+    });
+
+    it('imports a schedule nothing matches as new unless the user picks one to update', async () =>
+    {
+        const planId = await env.repository.saveSchedule(new Schedule({ name: 'Plan', startDate: today, days: [[await saveRoutine('Legs', [await saveExercise('Squat')])], [], [], [], [], [], []] }));
+        const code = ShareCodec.encodeSchedule(new Schedule({ name: 'Summer block', startDate: today, days: [[new Routine({ name: 'Legs', slots: [RoutineSlot.single(Exercise.uniform({ name: 'Squat', sets: 3, value: 8, weight: 100 }))] })], [], [], [], [], [], []] }));
+        const importer = new ImportViewModel(env.repository, code, () => today);
+        const state = await until(() => importer.current, (value) => value.payload != null);
+        expect(state.target).toBeNull();
+        expect(state.choices).toEqual([{ id: planId, name: 'Plan' }]);
+        importer.setUpdateExisting(true);
+        expect(importer.current.updateExisting).toBe(false);
+
+        await importer.chooseTarget(planId);
+        await importer.import();
+        // The sender's plan wins on a first update, so the copy takes the sender's name.
+        expect(importer.current.importedMessage).toBe('Updated "Plan": weekly plan updated');
+        expect((await env.repository.getAllSchedules()).map((schedule) => schedule.name)).toEqual(['Summer block']);
+        expect(await env.repository.getAllExercises()).toHaveLength(1);
     });
 });
 

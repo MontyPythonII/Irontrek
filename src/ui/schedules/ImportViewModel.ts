@@ -7,23 +7,35 @@ import { LocalDate } from '../../domain/model/LocalDate';
 import { Schedule } from '../../domain/model/Schedule';
 import { Disposable } from '../common/AppContext';
 
-// The recipient's existing copy of a scanned schedule, found through the schedule's sync id.
-export interface LinkedSchedule
+// How the copy an update would land on was found: it carries the code's sync id, it has the same name, or the user picked it.
+export type UpdateTargetMatch = 'linked' | 'name' | 'chosen';
+
+// A schedule on this phone that a scanned code could update.
+export interface ScheduleChoice
 {
     readonly id : number;
     readonly name : string;
 }
 
+// The schedule a scanned code would update, and whether that would be its first update from this sender (the sender's plan wins) rather than a merge.
+export interface UpdateTarget extends ScheduleChoice
+{
+    readonly match : UpdateTargetMatch;
+    readonly firstUpdate : boolean;
+}
+
 /*
  * ImportUiState
- * The pasted code, what it decodes to, whether this phone already holds a copy of that schedule, and the outcome of importing it.
+ * The pasted code, what it decodes to, which of this phone's schedules it would update (and the others it could update instead), and the outcome of importing it. linkedCopyId is the schedule that already carries the code's sync id, if any.
  */
 export interface ImportUiState
 {
     code : string;
     payload : ShareCodec.SharePayload | null;
     error : string | null;
-    linked : LinkedSchedule | null;
+    target : UpdateTarget | null;
+    choices : readonly ScheduleChoice[];
+    linkedCopyId : number | null;
     updateExisting : boolean;
     activateSchedule : boolean;
     importing : boolean;
@@ -32,8 +44,17 @@ export interface ImportUiState
 
 export function initialImportState() : ImportUiState
 {
-    return { code: '', payload: null, error: null, linked: null, updateExisting: false, activateSchedule: true, importing: false, importedMessage: null };
+    return { code: '', payload: null, error: null, target: null, choices: [], linkedCopyId: null, updateExisting: false, activateSchedule: true, importing: false, importedMessage: null };
 }
+
+interface CopyLookup
+{
+    readonly target : UpdateTarget | null;
+    readonly choices : readonly ScheduleChoice[];
+    readonly linkedCopyId : number | null;
+}
+
+const NO_COPIES : CopyLookup = { target: null, choices: [], linkedCopyId: null };
 
 // The result line after an update, naming only what actually changed.
 export function describeUpdate(name : string, summary : ScheduleUpdateSummary) : string
@@ -68,7 +89,7 @@ export function sessionCount(payload : ShareCodec.SharePayload | null) : number
 
 /*
  * ImportViewModel
- * Decodes a share code into a preview and either imports it as new exercises, routines and optionally a schedule (with the sender's history when the code carries it), or, when this phone already holds that schedule, updates the existing copy in place.
+ * Decodes a share code into a preview and either imports it as new exercises, routines and optionally a schedule (with the sender's history when the code carries it), or updates one of this phone's schedules in place: the copy linked to the code, else one with the same name, else any the user picks.
  */
 export class ImportViewModel implements Disposable
 {
@@ -109,7 +130,7 @@ export class ImportViewModel implements Disposable
     // Decoding is deferred a tick so typing stays responsive; a result is dropped if the text changed meanwhile.
     setCode(value : string) : void
     {
-        this.update((state) => ({ ...state, code: value, payload: null, error: null, linked: null, updateExisting: false, importedMessage: null }));
+        this.update((state) => ({ ...state, code: value, payload: null, error: null, ...NO_COPIES, updateExisting: false, importedMessage: null }));
         if (value.trim().length === 0)
         {
             return;
@@ -124,7 +145,20 @@ export class ImportViewModel implements Disposable
 
     setUpdateExisting(enabled : boolean) : void
     {
-        this.update((state) => ({ ...state, updateExisting: enabled && state.linked != null }));
+        this.update((state) => ({ ...state, updateExisting: enabled && state.target != null }));
+    }
+
+    // Picking a schedule also selects updating it, since that is the only reason to pick one.
+    async chooseTarget(scheduleId : number) : Promise<void>
+    {
+        const state = this.current;
+        const choice = state.choices.find((candidate) => candidate.id === scheduleId);
+        if (state.payload?.kind !== 'schedule' || choice == null)
+        {
+            return;
+        }
+        const target = await this.describeTarget(choice, scheduleId === state.linkedCopyId ? 'linked' : 'chosen', state.payload.schedule);
+        this.update((current) => current.code !== state.code ? current : { ...current, target, updateExisting: true });
     }
 
     // The preview and the existing-copy check land together, so Import can never run as a fresh import before the app knows an update was possible.
@@ -140,22 +174,32 @@ export class ImportViewModel implements Disposable
         {
             error = failure instanceof Error && failure.message.length > 0 ? failure.message : 'This code could not be read.';
         }
-        const linked = payload?.kind === 'schedule' ? await this.findLinked(payload.schedule) : null;
-        this.update((state) => state.code !== code ? state : { ...state, payload, error, linked, updateExisting: linked != null });
+        const copies = payload?.kind === 'schedule' ? await this.lookUpCopies(payload.schedule) : NO_COPIES;
+        this.update((state) => state.code !== code ? state : { ...state, payload, error, ...copies, updateExisting: copies.target != null });
     }
 
-    private async findLinked(schedule : Schedule) : Promise<LinkedSchedule | null>
+    // The linked copy is the natural target; failing that, a same-named schedule is most likely the same plan brought over some other way.
+    private async lookUpCopies(schedule : Schedule) : Promise<CopyLookup>
     {
         try
         {
-            const existing = await this.repository.findScheduleBySyncId(schedule.syncId);
-            return existing == null ? null : { id: existing.id, name: existing.name };
+            const linked = await this.repository.findScheduleBySyncId(schedule.syncId);
+            const existing = linked ?? await this.repository.findScheduleByName(schedule.name);
+            const choices = (await this.repository.getAllSchedules()).map((item) => ({ id: item.id, name: item.name }));
+            const target = existing == null ? null : await this.describeTarget(existing, linked != null ? 'linked' : 'name', schedule);
+            return { target, choices, linkedCopyId: linked?.id ?? null };
         }
         catch (failure)
         {
             console.warn('Looking up an existing copy failed', failure);
-            return null;
+            return NO_COPIES;
         }
+    }
+
+    private async describeTarget(choice : ScheduleChoice, match : UpdateTargetMatch, incoming : Schedule) : Promise<UpdateTarget>
+    {
+        const firstUpdate = await this.repository.isFirstScheduleUpdate(choice.id, incoming);
+        return { id: choice.id, name: choice.name, match, firstUpdate };
     }
 
     async import() : Promise<void>
@@ -186,13 +230,13 @@ export class ImportViewModel implements Disposable
             await this.repository.importRoutine(payload.routine);
             return `Imported routine "${payload.routine.name}"`;
         }
-        if (state.linked != null && state.updateExisting)
+        if (state.target != null && state.updateExisting)
         {
-            const summary = await this.repository.updateSharedSchedule(state.linked.id, payload.schedule);
-            return describeUpdate(state.linked.name, summary);
+            const summary = await this.repository.updateSharedSchedule(state.target.id, payload.schedule);
+            return describeUpdate(state.target.name, summary);
         }
         // A second, separate copy must not share sync ids with the linked one, or later updates could not tell them apart.
-        await this.repository.importSchedule(payload.schedule, { activate: state.activateSchedule, history: payload.history, linked: state.linked == null });
+        await this.repository.importSchedule(payload.schedule, { activate: state.activateSchedule, history: payload.history, linked: state.linkedCopyId == null });
         const sessions = sessionCount(payload);
         const withHistory = sessions > 0 ? ` with ${Formatters.count(sessions, 'exercise log')}` : '';
         return `Imported schedule "${payload.schedule.name}"${withHistory}`;

@@ -1,4 +1,5 @@
 import { planScheduleUpdate, ScheduleUpdatePlan, ScheduleUpdateSummary } from '../../domain/logic/ScheduleSync';
+import { isFirstUpdate } from '../../domain/logic/SyncIdAlignment';
 import * as UnitConversion from '../../domain/logic/UnitConversion';
 import { Exercise, ExerciseSet } from '../../domain/model/Exercise';
 import { LocalDate } from '../../domain/model/LocalDate';
@@ -447,7 +448,29 @@ export class WorkoutRepository
         return this.db.read(async (sql) => (await this.loadSchedules(sql, 'syncId = ?', [syncId], 'ORDER BY id ASC'))[0] ?? null);
     }
 
-    // Merges a re-shared schedule into the linked copy in one transaction (see ScheduleSync for the rules) and remembers it as the new base for the next update.
+    // A schedule with the same name, for copies that were never linked (restored from the original app, or built separately on each phone). The active one wins a tie.
+    findScheduleByName(name : string) : Promise<Schedule | null>
+    {
+        const trimmed = name.trim();
+        if (trimmed.length === 0)
+        {
+            return Promise.resolve(null);
+        }
+        return this.db.read(async (sql) => (await this.loadSchedules(sql, 'name = ? COLLATE NOCASE', [trimmed], 'ORDER BY isActive DESC, id ASC'))[0] ?? null);
+    }
+
+    // Whether updating this copy from the given code would be its first update from that sender, where the sender's plan wins, rather than a three-way merge against the version received last time.
+    isFirstScheduleUpdate(scheduleId : number, incoming : Schedule) : Promise<boolean>
+    {
+        return this.db.read(async (sql) =>
+        {
+            const row = await sql.first<{ syncId : string | null }>('SELECT syncId FROM schedules WHERE id = ?', [scheduleId]);
+            const base = await this.loadSyncBase(sql, scheduleId);
+            return isFirstUpdate(base?.syncId ?? null, row?.syncId ?? '', incoming.syncId);
+        });
+    }
+
+    // Merges a re-shared schedule into the chosen copy in one transaction (see ScheduleSync for the rules) and remembers it as the new base for the next update.
     updateSharedSchedule(scheduleId : number, incoming : Schedule) : Promise<ScheduleUpdateSummary>
     {
         return this.db.write(SCHEDULE_TABLES, async (sql) =>
@@ -457,12 +480,19 @@ export class WorkoutRepository
             {
                 throw new Error('Schedule not found');
             }
-            const row = await sql.first<{ syncBase : string | null }>('SELECT syncBase FROM schedules WHERE id = ?', [scheduleId]);
-            const base = row?.syncBase == null ? null : scheduleFromText(row.syncBase, LocalDate.now(this.clock));
-            const library = { exercises: await this.loadExercises(sql, '1', []), routines: await this.loadRoutines(sql, '1', []) };
-            const plan = planScheduleUpdate(local, incoming, base, library);
+            const base = await this.loadSyncBase(sql, scheduleId);
+            const context = {
+                exercises: await this.loadExercises(sql, '1', []),
+                routines: await this.loadRoutines(sql, '1', []),
+                trainedExerciseIds: new Set(await this.selectIds(sql, 'SELECT DISTINCT exerciseId AS id FROM exercise_progress'))
+            };
+            const plan = planScheduleUpdate(local, incoming, base, context);
             await this.applyUpdatePlanTx(sql, plan);
-            await this.storeSyncBaseTx(sql, scheduleId, incoming);
+            if (plan.summary.newlyLinked)
+            {
+                await this.releaseAdoptedSyncIdsTx(sql, scheduleId);
+            }
+            await this.storeSyncBaseTx(sql, scheduleId, plan.received);
             return plan.summary;
         });
     }
@@ -805,6 +835,22 @@ export class WorkoutRepository
     private async storeSyncBaseTx(sql : SqlExecutor, scheduleId : number, received : Schedule) : Promise<void>
     {
         await sql.run('UPDATE schedules SET syncBase = ? WHERE id = ?', [JSON.stringify(scheduleToJson(received)), scheduleId]);
+    }
+
+    private async loadSyncBase(sql : SqlExecutor, scheduleId : number) : Promise<Schedule | null>
+    {
+        const row = await sql.first<{ syncBase : string | null }>('SELECT syncBase FROM schedules WHERE id = ?', [scheduleId]);
+        return row?.syncBase == null ? null : scheduleFromText(row.syncBase, LocalDate.now(this.clock));
+    }
+
+    // A link belongs to one copy. Once this copy has taken the sender's sync ids, any other schedule, routine or exercise still carrying one of them gets a fresh id, so a later update can only land here.
+    private async releaseAdoptedSyncIdsTx(sql : SqlExecutor, scheduleId : number) : Promise<void>
+    {
+        const routinesInSchedule = 'SELECT routineId FROM schedule_routines WHERE scheduleId = ?';
+        const exercisesInSchedule = `SELECT exerciseId FROM routine_exercises WHERE routineId IN (${routinesInSchedule})`;
+        await sql.run(`UPDATE schedules SET syncId = ${NEW_SYNC_ID_SQL}, syncBase = NULL WHERE id != ? AND syncId = (SELECT syncId FROM schedules WHERE id = ?)`, [scheduleId, scheduleId]);
+        await sql.run(`UPDATE routines SET syncId = ${NEW_SYNC_ID_SQL} WHERE id NOT IN (${routinesInSchedule}) AND syncId IN (SELECT syncId FROM routines WHERE id IN (${routinesInSchedule}))`, [scheduleId, scheduleId]);
+        await sql.run(`UPDATE exercises SET syncId = ${NEW_SYNC_ID_SQL} WHERE id NOT IN (${exercisesInSchedule}) AND syncId IN (SELECT syncId FROM exercises WHERE id IN (${exercisesInSchedule}))`, [scheduleId, scheduleId]);
     }
 
     // New items are stored first so the routines and days that reference them, matched by object identity, can be given their new ids.

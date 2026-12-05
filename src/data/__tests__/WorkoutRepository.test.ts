@@ -552,7 +552,7 @@ describe('Shared schedule sync', () =>
         expect(second.history).toBeNull();
         expect((await recipient.repository.findScheduleBySyncId(second.schedule.syncId))?.id).toBe(importedId);
         const summary = await recipient.repository.updateSharedSchedule(importedId, second.schedule);
-        expect(summary).toEqual({ exercisesChanged: 1, exercisesAdded: 2, routinesChanged: 1, routinesAdded: 1, assignmentsAdded: 1, detailsChanged: false });
+        expect(summary).toEqual({ exercisesChanged: 1, exercisesAdded: 2, routinesChanged: 1, routinesAdded: 1, assignmentsAdded: 1, detailsChanged: false, newlyLinked: false });
 
         const updated = (await recipient.repository.getSchedule(importedId)) as Schedule;
         expect(updated.isActive).toBe(true);
@@ -582,5 +582,143 @@ describe('Shared schedule sync', () =>
         expect(copy.days[0][0].slots[0].primary.syncId).not.toBe(plan.days[0][0].slots[0].primary.syncId);
         expect((await recipient.repository.findScheduleBySyncId(plan.syncId))?.id).toBe(linkedId);
         expect(await recipient.repository.getAllExercises()).toHaveLength(4);
+    });
+
+    // The same Push/Back plan built on the recipient's phone by hand (or restored from the original app), so none of its sync ids match the sender's.
+    async function buildRecipientPlan(name : string = 'Plan') : Promise<Schedule>
+    {
+        const store = async (exercise : Exercise) : Promise<Exercise> => exercise.copy({ id: await recipient.repository.saveExercise(exercise) });
+        const bench = await store(Exercise.uniform({ name: 'Bench', sets: 3, value: 8, weight: 100 }));
+        const row = await store(Exercise.uniform({ name: 'Row', sets: 3, value: 8, weight: 80 }));
+        const push = (await recipient.repository.getRoutine(await recipient.repository.saveRoutine(new Routine({ name: 'Push', slots: [RoutineSlot.single(bench), RoutineSlot.single(row)] })))) as Routine;
+        const back = (await recipient.repository.getRoutine(await recipient.repository.saveRoutine(new Routine({ name: 'Back', slots: [RoutineSlot.single(row)] })))) as Routine;
+        const id = await recipient.repository.saveSchedule(new Schedule({ name, isActive: true, startDate: today, days: [[push], [], [], [back], [], [], []] }));
+        return (await recipient.repository.getSchedule(id)) as Schedule;
+    }
+
+    function withoutSyncIds(schedule : Schedule) : Schedule
+    {
+        return schedule.copy({
+            syncId: '',
+            days: schedule.days.map((day) => day.map((routine) => routine.copy({
+                syncId: '',
+                slots: routine.slots.map((slot) => new RoutineSlot(slot.options.map((option) => option.copy({ syncId: '' })), slot.safePreferredIndex))
+            })))
+        });
+    }
+
+    async function expectUniqueSyncIds(repository : WorkoutRepository) : Promise<void>
+    {
+        const exercises = (await repository.getAllExercises()).map((item) => item.syncId);
+        const routines = (await repository.getAllRoutines()).map((item) => item.syncId);
+        const schedules = (await repository.getAllSchedules()).map((item) => item.syncId);
+        for (const ids of [exercises, routines, schedules])
+        {
+            expect(new Set(ids).size).toBe(ids.length);
+        }
+    }
+
+    it('updates a same-named copy that was never linked, keeping its history and trained weights, then links it', async () =>
+    {
+        // Since the recipient got their copy, the sender lengthened Bench's rest and added Fly to Push.
+        const plan = await buildSenderPlan();
+        const senderPush = plan.days[0][0];
+        const senderBench = senderPush.slots[0].primary;
+        await env.repository.saveExercise(senderBench.copy({ restSeconds: 150 }));
+        const fly = await saveExercise('Fly', 30);
+        const benchNow = (await env.repository.getExercise(senderBench.id)) as Exercise;
+        await env.repository.saveRoutine(senderPush.copy({ slots: [RoutineSlot.single(benchNow), RoutineSlot.single(fly), senderPush.slots[1]] }));
+
+        const mine = await buildRecipientPlan();
+        const myBench = mine.days[0][0].slots[0].primary;
+        const myRow = mine.days[0][0].slots[1].primary;
+        const trained = [new ExerciseSet(8, 130), new ExerciseSet(8, 130), new ExerciseSet(7, 135)];
+        await recipient.repository.saveExercise(myBench.copy({ sets: trained }));
+        await recipient.repository.recordProgress(progress(myBench.id, 1000, trained));
+
+        const code = decodeSchedule(await senderCode(plan.id));
+        expect(await recipient.repository.findScheduleBySyncId(code.schedule.syncId)).toBeNull();
+        expect((await recipient.repository.findScheduleByName('  plan '))?.id).toBe(mine.id);
+        expect(await recipient.repository.isFirstScheduleUpdate(mine.id, code.schedule)).toBe(true);
+        const summary = await recipient.repository.updateSharedSchedule(mine.id, code.schedule);
+        expect(summary).toEqual({ exercisesChanged: 1, exercisesAdded: 1, routinesChanged: 1, routinesAdded: 0, assignmentsAdded: 0, detailsChanged: false, newlyLinked: true });
+
+        const updated = (await recipient.repository.getSchedule(mine.id)) as Schedule;
+        const push = updated.days[0][0];
+        expect(push.id).toBe(mine.days[0][0].id);
+        expect(push.slots.map((slot) => slot.primary.name)).toEqual(['Bench', 'Fly', 'Row']);
+        expect(push.slots[0].primary).toMatchObject({ id: myBench.id, restSeconds: 150, sets: trained });
+        expect(push.slots[2].primary.id).toBe(myRow.id);
+        expect(updated.days[3][0].slots[0].primary.id).toBe(myRow.id);
+        expect(await recipient.repository.getAllExercises()).toHaveLength(3);
+        expect(await recipient.repository.getAllRoutines()).toHaveLength(2);
+        expect((await recipient.repository.getAllProgress()).map((entry) => entry.exerciseId)).toEqual([myBench.id]);
+
+        // The copy now carries the sender's ids, so the next share finds it directly and merges against this version.
+        expect(updated.syncId).toBe(plan.syncId);
+        expect(push.syncId).toBe(senderPush.syncId);
+        expect((await recipient.repository.findScheduleBySyncId(plan.syncId))?.id).toBe(mine.id);
+        expect(await recipient.repository.isFirstScheduleUpdate(mine.id, code.schedule)).toBe(false);
+        await recipient.repository.saveExercise(((await recipient.repository.getExercise(myRow.id)) as Exercise).copy({ name: 'My Row' }));
+        await env.repository.saveExercise(fly.copy({ restSeconds: 45 }));
+        const next = await recipient.repository.updateSharedSchedule(mine.id, decodeSchedule(await senderCode(plan.id)).schedule);
+        expect(next).toMatchObject({ exercisesChanged: 1, exercisesAdded: 0, newlyLinked: false });
+        const again = (await recipient.repository.getSchedule(mine.id)) as Schedule;
+        expect(again.days[0][0].slots.map((slot) => slot.primary.name)).toEqual(['Bench', 'Fly', 'My Row']);
+        expect(again.days[0][0].slots[1].primary.restSeconds).toBe(45);
+        await expectUniqueSyncIds(recipient.repository);
+    });
+
+    it('moves the link to another schedule when the recipient picks it instead', async () =>
+    {
+        const plan = await buildSenderPlan();
+        const shared = decodeSchedule(await senderCode(plan.id));
+        const linkedId = await recipient.repository.importSchedule(shared.schedule, { activate: true });
+        const picked = await buildRecipientPlan('Old plan');
+
+        const summary = await recipient.repository.updateSharedSchedule(picked.id, shared.schedule);
+        expect(summary.newlyLinked).toBe(true);
+        expect((await recipient.repository.getSchedule(picked.id))?.name).toBe('Plan');
+        expect((await recipient.repository.findScheduleBySyncId(plan.syncId))?.id).toBe(picked.id);
+        expect((await recipient.repository.getSchedule(linkedId))?.syncId).not.toBe(plan.syncId);
+        expect(await recipient.repository.isFirstScheduleUpdate(linkedId, shared.schedule)).toBe(true);
+        await expectUniqueSyncIds(recipient.repository);
+    });
+
+    it('updates by name from a code without sync ids, and stays linked by the recipient\'s own ids', async () =>
+    {
+        const plan = await buildSenderPlan();
+        const mine = await buildRecipientPlan();
+        const legacy = withoutSyncIds(decodeSchedule(await senderCode(plan.id)).schedule);
+        expect(await recipient.repository.findScheduleBySyncId(legacy.syncId)).toBeNull();
+        expect((await recipient.repository.findScheduleByName(legacy.name))?.id).toBe(mine.id);
+
+        expect(isUpToDate(await recipient.repository.updateSharedSchedule(mine.id, legacy))).toBe(true);
+        expect((await recipient.repository.getSchedule(mine.id))?.syncId).toBe(mine.syncId);
+        expect(await recipient.repository.isFirstScheduleUpdate(mine.id, legacy)).toBe(false);
+
+        // A later code from the original app adds Curl to Back; it is added once, beside the recipient's own Row.
+        const curl = await saveExercise('Curl', 25);
+        const back = plan.days[3][0];
+        await env.repository.saveRoutine(back.copy({ slots: [...back.slots, RoutineSlot.single(curl)] }));
+        const summary = await recipient.repository.updateSharedSchedule(mine.id, withoutSyncIds(decodeSchedule(await senderCode(plan.id)).schedule));
+        expect(summary).toMatchObject({ exercisesAdded: 1, routinesChanged: 1, newlyLinked: false });
+        const updated = (await recipient.repository.getSchedule(mine.id)) as Schedule;
+        expect(updated.days[3][0].slots.map((slot) => slot.primary.name)).toEqual(['Row', 'Curl']);
+        expect(updated.days[3][0].slots[0].primary.id).toBe(mine.days[3][0].slots[0].primary.id);
+        expect(await recipient.repository.getAllExercises()).toHaveLength(3);
+        await expectUniqueSyncIds(recipient.repository);
+    });
+
+    it('finds a plan shared back to the phone it came from already up to date', async () =>
+    {
+        await SampleData.seed(env.repository, true, today);
+        const active = (await env.repository.getActiveSchedule()) as Schedule;
+        const trainedId = active.allRoutines[0].slots[0].primary.id;
+        await env.repository.recordProgress(progress(trainedId, 1000, [new ExerciseSet(8, 100)]));
+        const code = decodeSchedule(ShareCodec.encodeSchedule(active));
+        expect(await env.repository.isFirstScheduleUpdate(active.id, code.schedule)).toBe(true);
+        expect(isUpToDate(await env.repository.updateSharedSchedule(active.id, code.schedule))).toBe(true);
+        expect(await env.repository.getSchedule(active.id)).toEqual(active);
     });
 });

@@ -14,7 +14,7 @@
       "adaptiveIcon": {
         "foregroundImage": "./assets/adaptive-icon.png",
         "backgroundImage": "./assets/adaptive-background.png",
-        "backgroundColor": "#C9CED4",
+        "backgroundColor": "#D8DCE1",
         "monochromeImage": "./assets/monochrome-icon.png"
       },
       "permissions": [
@@ -55,9 +55,13 @@
       [
         "expo-splash-screen",
         {
-          "backgroundColor": "#C9CED4",
+          "backgroundColor": "#D8DCE1",
           "image": "./assets/splash-icon.png",
-          "imageWidth": 160
+          "imageWidth": 280,
+          "dark": {
+            "backgroundColor": "#121315",
+            "image": "./assets/splash-icon-dark.png"
+          }
         }
       ],
       [
@@ -83,6 +87,12 @@
         "./plugins/withNdkVersion",
         {
           "version": "28.2.13676358"
+        }
+      ],
+      [
+        "./plugins/withNightWindowBackground",
+        {
+          "color": "#121315"
         }
       ]
     ]

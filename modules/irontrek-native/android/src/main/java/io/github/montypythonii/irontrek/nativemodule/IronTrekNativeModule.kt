@@ -1,8 +1,10 @@
 package io.github.montypythonii.irontrek.nativemodule
 
 import android.app.Activity
+import android.app.UiModeManager
 import android.content.Context
 import android.content.Intent
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
@@ -98,6 +100,21 @@ class IronTrekNativeModule : Module()
 
         Function("getDynamicPalette") {
             DynamicPalette.read(context)
+        }
+
+        // Android 12+ draws the splash screen before any app code runs, using the night mode the system stores for this app, so the in-app theme choice is persisted there for the next launch. Older versions can only follow the system setting.
+        Function("setAppNightMode") { mode : String ->
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S)
+            {
+                val nightMode = when (mode)
+                {
+                    "dark" -> UiModeManager.MODE_NIGHT_YES
+                    "light" -> UiModeManager.MODE_NIGHT_NO
+                    else -> UiModeManager.MODE_NIGHT_AUTO
+                }
+                runCatching { context.getSystemService(UiModeManager::class.java)?.setApplicationNightMode(nightMode) }
+            }
+            Unit
         }
 
         AsyncFunction("saveDocument") { fileName : String, mimeType : String, content : String, promise : Promise ->

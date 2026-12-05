@@ -7,7 +7,8 @@ import { AppState, StyleSheet, useColorScheme, View } from 'react-native';
 import { PaperProvider, Text } from 'react-native-paper';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { AppContainer } from './app/AppContainer';
-import { DynamicPaletteMap, IronTrekNative } from './native/IronTrekNative';
+import { ThemeMode } from './data/settings/SettingsRepository';
+import { AppNightMode, DynamicPaletteMap, IronTrekNative } from './native/IronTrekNative';
 import { AppContainerProvider, useSettings } from './ui/common/AppContext';
 import { AppNavigator } from './ui/navigation/AppNavigator';
 import { RootParamList } from './ui/navigation/Routes';
@@ -55,6 +56,32 @@ function useDynamicPalette(enabled : boolean) : DynamicPaletteMap | null
     return palette;
 }
 
+function nightModeFor(mode : ThemeMode) : AppNightMode
+{
+    if (mode === ThemeMode.DARK)
+    {
+        return 'dark';
+    }
+    if (mode === ThemeMode.LIGHT)
+    {
+        return 'light';
+    }
+    return 'system';
+}
+
+// The native splash is drawn before JavaScript runs, so the in-app theme choice is handed to the platform for the next launch's splash to follow.
+function applyNativeNightMode(mode : ThemeMode) : void
+{
+    try
+    {
+        IronTrekNative?.setAppNightMode(nightModeFor(mode));
+    }
+    catch
+    {
+        // A native build that predates this function keeps the system-driven splash; the in-app theme is unaffected.
+    }
+}
+
 /*
  * ThemedApp
  * Applies the user's theme reactively and hosts navigation; hides the splash screen once the first frame of navigation is ready.
@@ -73,6 +100,11 @@ function ThemedApp() : React.JSX.Element
     {
         void SystemUI.setBackgroundColorAsync(theme.colors.background).catch(() => undefined);
     }, [theme.colors.background]);
+
+    useEffect(() =>
+    {
+        applyNativeNightMode(settings.themeMode);
+    }, [settings.themeMode]);
 
     return (
         <PaperProvider theme={theme} settings={{ icon: renderIcon }}>

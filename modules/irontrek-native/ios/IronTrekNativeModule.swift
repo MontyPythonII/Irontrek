@@ -71,6 +71,10 @@ public final class IronTrekNativeModule: Module
             return nil
         }
 
+        // The iOS launch screen always follows the system appearance; there is no per-app setting to persist.
+        Function("setAppNightMode") { (_ : String) in
+        }
+
         AsyncFunction("saveDocument") { (_ : String, _ : String, _ : String) -> Bool in
             return false
         }

@@ -30,16 +30,21 @@ export class DayState
  * Resolves a date's state from its scheduled routines and recorded completions. Partial and skipped submissions are honoured, routines are matched by id before name, and a missed past day only counts as skipped inside the schedule's date range.
  */
 
-export function statusFor(routine : Routine, completions : readonly WorkoutCompletion[]) : CompletionStatus | null
+// The recorded outcome of a routine among one day's completions: by id while the routine exists, otherwise by the name it was logged under.
+export function completionFor(routine : Routine, completions : readonly WorkoutCompletion[]) : WorkoutCompletion | null
 {
     const byId = completions.find((completion) => completion.routineId != null && completion.routineId === routine.id);
     if (byId != null)
     {
-        return byId.status;
+        return byId;
     }
     const target = routine.name.toLowerCase();
-    const byName = completions.find((completion) => completion.routineId == null && completion.routineName.toLowerCase() === target);
-    return byName?.status ?? null;
+    return completions.find((completion) => completion.routineId == null && completion.routineName.toLowerCase() === target) ?? null;
+}
+
+export function statusFor(routine : Routine, completions : readonly WorkoutCompletion[]) : CompletionStatus | null
+{
+    return completionFor(routine, completions)?.status ?? null;
 }
 
 export function resolve(date : LocalDate, scheduled : readonly Routine[], completions : readonly WorkoutCompletion[], today : LocalDate, inScheduleRange : boolean) : DayState

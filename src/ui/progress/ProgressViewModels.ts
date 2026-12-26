@@ -230,12 +230,13 @@ export interface LoggedExercise
 
 /*
  * RoutineSection
- * One scheduled routine on the detail day with what was logged under it and which slots were not done.
+ * One scheduled routine on the detail day with what was logged under it and which slots were not done. completion is the recorded outcome behind status, kept for the workout's start, finish and running time.
  */
 export interface RoutineSection
 {
     routine : Routine;
     status : CompletionStatus | null;
+    completion : WorkoutCompletion | null;
     logged : LoggedExercise[];
     notDone : Exercise[];
     adHoc : boolean;
@@ -315,13 +316,14 @@ export function buildDayDetail(inputs : DayDetailInputs) : DayDetailUiState
             const belongs = entry.routineId != null ? entry.routineId === routine.id : optionIds.has(entry.exerciseId);
             return belongs && claim(entry.id);
         });
-        const status = DayStatus.statusFor(routine, completions);
+        const completion = DayStatus.completionFor(routine, completions);
+        const status = completion?.status ?? null;
         const loggedIds = new Set(mine.map((item) => item.entry.exerciseId));
         // Unscheduled routines only list missing exercises once they have been submitted.
         const notDone = adHoc && status == null
             ? []
             : routine.slots.filter((slot) => !slot.options.some((option) => loggedIds.has(option.id))).map((slot) => slot.primary);
-        sections.push({ routine, status, logged: mine, notDone, adHoc });
+        sections.push({ routine, status, completion, logged: mine, notDone, adHoc });
     };
 
     scheduled.forEach((routine) => addSection(routine, false));
@@ -354,7 +356,14 @@ export function buildDayDetail(inputs : DayDetailInputs) : DayDetailUiState
         }
         const completion = completions.find((candidate) => candidate.routineId === routineId);
         const mine = logged.filter((item) => item.entry.routineId === routineId && claim(item.entry.id));
-        sections.push({ routine: new Routine({ id: routineId, name: completion?.routineName ?? 'Deleted routine' }), status: completion?.status ?? null, logged: mine, notDone: [], adHoc: true });
+        sections.push({
+            routine: new Routine({ id: routineId, name: completion?.routineName ?? 'Deleted routine' }),
+            status: completion?.status ?? null,
+            completion: completion ?? null,
+            logged: mine,
+            notDone: [],
+            adHoc: true
+        });
     });
 
     return {

@@ -44,6 +44,7 @@ export const AppIcons = {
     play: 'mi:play-arrow',
     qrScanner: 'mi:qr-code-scanner',
     repeat: 'mi:repeat',
+    schedule: 'mi:schedule',
     search: 'mi:search',
     settings: 'mi:settings',
     settingsOutline: 'cog-outline',

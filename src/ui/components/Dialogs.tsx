@@ -19,6 +19,13 @@ interface AppDialogProps
     testID? : string;
 }
 
+// The buttons of a dialog as a flat list. Paper's Dialog.Actions styles its direct children (compact, spaced apart), so buttons handed over inside a fragment have to be taken out of it first: the fragment itself would receive those props, which React rejects, and the buttons would get none of them. Empty entries from conditional buttons are dropped so the last button is recognised as the last.
+export function dialogActionElements(actions : ReactNode) : ReactNode[]
+{
+    const inner = React.isValidElement<{ children? : ReactNode }>(actions) && actions.type === React.Fragment ? actions.props.children : actions;
+    return React.Children.toArray(inner);
+}
+
 // Material 3 alert dialog frame on the high container tone, with the title and action layout Compose uses.
 export function AppDialog({ title, onDismiss, children, actions, scrollable = false, testID } : AppDialogProps) : React.JSX.Element
 {
@@ -32,7 +39,7 @@ export function AppDialog({ title, onDismiss, children, actions, scrollable = fa
                         ? <Dialog.ScrollArea style={styles.scrollArea}><ScrollView keyboardShouldPersistTaps="handled">{children}</ScrollView></Dialog.ScrollArea>
                         : <Dialog.Content>{children}</Dialog.Content>
                 ) : null}
-                <Dialog.Actions>{actions}</Dialog.Actions>
+                <Dialog.Actions>{dialogActionElements(actions)}</Dialog.Actions>
             </Dialog>
         </Portal>
     );
@@ -76,6 +83,9 @@ interface DurationPickerDialogProps
     allowClear : boolean;
     onConfirm : (seconds : number) => void;
     onDismiss : () => void;
+    // Replaces "Cancel" with an action of its own, for a dialog whose way out means something other than "change nothing".
+    cancelLabel? : string;
+    onCancel? : () => void;
 }
 
 function digitsOnly(text : string, limit : number) : string
@@ -83,12 +93,13 @@ function digitsOnly(text : string, limit : number) : string
     return text.replace(/\D/g, '').slice(0, limit);
 }
 
-// Picks a duration as minutes and seconds; returns total seconds. A clear action is offered when zero is a meaningful choice. The fields are read the same way as the exercise editor's, so a time typed there survives being edited here.
-export function DurationPickerDialog({ title, description, initialSeconds, allowClear, onConfirm, onDismiss } : DurationPickerDialogProps) : React.JSX.Element
+// Picks a duration as minutes and seconds; returns total seconds. A clear action is offered when zero is a meaningful choice; where it is not, Save waits for a time above zero. The fields are read the same way as the exercise editor's, so a time typed there survives being edited here.
+export function DurationPickerDialog({ title, description, initialSeconds, allowClear, onConfirm, onDismiss, cancelLabel = 'Cancel', onCancel } : DurationPickerDialogProps) : React.JSX.Element
 {
     const theme = useAppTheme();
     const [minutes, setMinutes] = useState<string>(minutesField(initialSeconds));
     const [seconds, setSeconds] = useState<string>(secondsField(initialSeconds));
+    const total = secondsFromFields(minutes, seconds);
 
     return (
         <AppDialog
@@ -97,9 +108,9 @@ export function DurationPickerDialog({ title, description, initialSeconds, allow
             testID="durationDialog"
             actions={(
                 <>
-                    <Button onPress={onDismiss}>Cancel</Button>
+                    <Button onPress={onCancel ?? onDismiss} testID="durationCancel">{cancelLabel}</Button>
                     {allowClear ? <Button onPress={() => onConfirm(0)}>Clear</Button> : null}
-                    <Button onPress={() => onConfirm(secondsFromFields(minutes, seconds))} testID="durationSave">Save</Button>
+                    <Button onPress={() => onConfirm(total)} disabled={!allowClear && total === 0} testID="durationSave">Save</Button>
                 </>
             )}
         >

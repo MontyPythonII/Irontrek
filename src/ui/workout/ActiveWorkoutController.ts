@@ -2,6 +2,7 @@ import * as Formatters from '../../domain/logic/Formatters';
 import { parseDoubleOrNull, roundToInt } from '../../domain/logic/NumberFormat';
 import * as PostWorkoutDefaults from '../../domain/logic/PostWorkoutDefaults';
 import * as UnitConversion from '../../domain/logic/UnitConversion';
+import * as WorkoutTiming from '../../domain/logic/WorkoutTiming';
 import { Exercise, ExerciseSet } from '../../domain/model/Exercise';
 import { LocalDate } from '../../domain/model/LocalDate';
 import { ProgressEntry } from '../../domain/model/Tracking';
@@ -29,7 +30,7 @@ export interface WorkoutDependencies
 
 /*
  * ActiveWorkoutController
- * Runs a workout session: exercise choices per slot, per-set logging, wall-clock countdowns for timed sets and rest, immediate persistence of each exercise's results, and a resumable session row so leaving the screen loses nothing. A 250 ms ticker drives the visible countdowns while a native wake at the next deadline keeps rest and timed sets finishing on time when the app is in the background.
+ * Runs a workout session: exercise choices per slot, per-set logging, wall-clock countdowns for timed sets and rest, immediate persistence of each exercise's results, and a resumable session row so leaving the screen loses nothing. A 250 ms ticker drives the visible countdowns while a native wake at the next deadline keeps rest and timed sets finishing on time when the app is in the background. It also times the workout: when it started, how long it has been open, when each set was done, and how long each exercise was in progress. Those clocks stop when the workout is closed and carry on when it is resumed.
  */
 export class ActiveWorkoutController
 {
@@ -43,6 +44,7 @@ export class ActiveWorkoutController
     private pendingPayload : string | null = null;
     private writing : Promise<void> | null = null;
     private sessionLoaded : boolean = false;
+    private sessionStored : boolean = false;
     private sessionCleared : boolean = false;
     private disposed : boolean = false;
     private readonly completions : Map<number, Promise<void>> = new Map();
@@ -75,12 +77,35 @@ export class ActiveWorkoutController
 
     dispose() : void
     {
+        this.pauseClocks();
         this.disposed = true;
         this.stopTicker();
         this.clearCueTimer();
         this.deps.timerHost.cancelWake();
         this.subscriptions.forEach((unsubscribe) => unsubscribe());
         this.deps.notifier.stop();
+    }
+
+    // Seconds the workout has been open, for the clock at the top of the screen.
+    elapsedSeconds() : number
+    {
+        return this.subject.value.clock.totalSeconds(this.now());
+    }
+
+    // Closing the workout stops its clocks, so time spent away from it is not counted. The pause is only written to a session that already exists: opening a routine and backing straight out must not leave a "Resume" behind. If the app is killed instead, nothing stops the clocks and they simply carry on from where they started.
+    private pauseClocks() : void
+    {
+        if (!this.sessionLoaded || this.sessionCleared || this.disposed)
+        {
+            return;
+        }
+        const now = this.now();
+        const current = this.subject.value;
+        this.subject.set(current.copy({ clock: current.clock.stop(now), slots: current.slots.map((slot) => slot.withClockRunning(false, now)) }));
+        if (this.sessionStored)
+        {
+            this.persist();
+        }
     }
 
     // Resolves once every queued session write has reached the database.
@@ -118,12 +143,18 @@ export class ActiveWorkoutController
         {
             return;
         }
+        // A new workout starts its clock now. A resumed one keeps its start time and what the clock had reached, and the clocks that leaving it stopped are started again.
+        const timing = payload == null ? null : SessionCodec.timing(payload);
+        const now = this.now();
         this.sessionLoaded = true;
+        this.sessionStored = payload != null;
         this.setState((state) => state.copy({
             loading: false,
             routine,
             date,
-            slots,
+            slots: slots.map((slot) => slot.withClockRunning(true, now)),
+            startedAt: timing?.startedAt ?? now,
+            clock: (timing?.clock ?? WorkoutTiming.Stopwatch.ZERO).start(now),
             keepScreenOn: settings.keepScreenOn,
             showDescriptions: settings.showDescriptions
         }));
@@ -278,7 +309,9 @@ export class ActiveWorkoutController
         {
             return;
         }
-        this.pendingPayload = SessionCodec.encode(this.routineId, this.subject.value.slots);
+        const current = this.subject.value;
+        this.sessionStored = true;
+        this.pendingPayload = SessionCodec.encode(this.routineId, current.slots, { startedAt: current.startedAt, clock: current.clock });
         if (this.writing == null)
         {
             this.writing = this.drainWrites().finally(() =>
@@ -321,10 +354,14 @@ export class ActiveWorkoutController
         // Only the chosen option is ticked. A countdown left running on the one being put away would sit there with a stale deadline and complete its set the moment the user switched back.
         this.cancelCountdownsIn(slotIndex);
         this.clearRestFor(slotIndex);
+        this.clearTimeCheckFor(slotIndex);
+        const now = this.now();
         this.updateSlot(slotIndex, (current) =>
         {
-            const withEntry = current.entries.has(optionIndex) ? current : current.withEntry(optionIndex, this.buildEntry(current.options[optionIndex]));
-            return withEntry.copy({ selectedIndex: optionIndex });
+            // The option being put away stops counting as in progress, and the one coming back picks its clock up again.
+            const stopped = current.withClockRunning(false, now);
+            const withEntry = stopped.entries.has(optionIndex) ? stopped : stopped.withEntry(optionIndex, this.buildEntry(stopped.options[optionIndex]));
+            return withEntry.copy({ selectedIndex: optionIndex }).withClockRunning(true, now);
         });
     }
 
@@ -335,7 +372,8 @@ export class ActiveWorkoutController
         {
             return;
         }
-        this.updateEntry(slotIndex, (entry) => entry.copy({ status: 'ACTIVE' }));
+        const now = this.now();
+        this.updateEntry(slotIndex, (entry) => entry.copy({ status: 'ACTIVE', startedAt: entry.startedAt ?? now, clock: entry.clock.start(now) }));
     }
 
     skipExercise(slotIndex : number) : void
@@ -347,7 +385,9 @@ export class ActiveWorkoutController
         }
         this.cancelCountdownsIn(slotIndex);
         this.clearRestFor(slotIndex);
-        this.updateEntry(slotIndex, (entry) => entry.copy({ status: 'SKIPPED', performed: null }));
+        this.clearTimeCheckFor(slotIndex);
+        const now = this.now();
+        this.updateEntry(slotIndex, (entry) => entry.copy({ status: 'SKIPPED', performed: null, clock: entry.clock.stop(now) }));
     }
 
     undoSkip(slotIndex : number) : void
@@ -369,23 +409,65 @@ export class ActiveWorkoutController
         this.updateSet(slotIndex, setIndex, (set) => set.copy({ weightText: text }));
     }
 
+    // "Done" on a set. A timed set is not logged straight away: it first asks how long it really went (see askActualTime).
     completeSet(slotIndex : number, setIndex : number) : void
     {
-        const set = this.activeEntry(slotIndex)?.sets[setIndex];
-        if (set == null)
+        const entry = this.activeEntry(slotIndex);
+        if (entry == null || entry.sets[setIndex] == null)
         {
             return;
         }
-        if (set.running)
+        if (entry.exercise.metric === ExerciseMetric.TIME)
         {
-            this.stopCountdownState(slotIndex, setIndex);
+            this.askActualTime(slotIndex, setIndex);
+            return;
         }
-        this.updateSet(slotIndex, setIndex, (current) => current.copy({ completed: true, skipped: false, endTimeMillis: null, prepEndMillis: null }));
+        this.logSet(slotIndex, setIndex, null);
+    }
+
+    // Marks the set done and starts the rest after it. actualSeconds is the time a timed set really went, null for every other kind. endedAt is when the set ended, which for a timed set is the tap on "Done" and not the answer to the question that followed.
+    private logSet(slotIndex : number, setIndex : number, actualSeconds : number | null, endedAt : number = this.now()) : void
+    {
+        this.stopCountdownState(slotIndex, setIndex);
+        this.markSetDone(slotIndex, setIndex, actualSeconds, endedAt);
         this.deps.cues.setDone();
         // A new set just finished, so any rest still counting from the previous one is stale.
         this.setState((state) => state.copy({ rest: null }));
         this.syncNotification();
         this.maybeStartRest(slotIndex);
+    }
+
+    // A timed set's clock goes back to its full target once the set is logged, so undoing it later starts afresh.
+    private markSetDone(slotIndex : number, setIndex : number, actualSeconds : number | null, endedAt : number) : void
+    {
+        this.updateEntry(slotIndex, (entry) =>
+        {
+            const others = entry.sets.filter((other, index) => index !== setIndex && other.completed).map((other) => other.completedAt);
+            const timed = entry.exercise.metric === ExerciseMetric.TIME;
+            return entry.copy({
+                sets: entry.sets.map((set, index) => index !== setIndex ? set : set.copy({
+                    completed: true,
+                    skipped: false,
+                    endTimeMillis: null,
+                    prepEndMillis: null,
+                    remainingSeconds: timed ? entry.targetSeconds(set) : set.remainingSeconds,
+                    completedAt: WorkoutTiming.stampFor(set.completedAt, others, entry.finishedAt, endedAt),
+                    actualSeconds
+                }))
+            });
+        });
+    }
+
+    // "Edit" on a logged set. A timed set asks again how long it went; any other set goes back to its fields, keeping the time it was done at so a corrected number does not move it.
+    editSet(slotIndex : number, setIndex : number) : void
+    {
+        const entry = this.activeEntry(slotIndex);
+        if (entry?.exercise.metric === ExerciseMetric.TIME && entry.sets[setIndex]?.completed === true)
+        {
+            this.askActualTime(slotIndex, setIndex);
+            return;
+        }
+        this.uncompleteSet(slotIndex, setIndex);
     }
 
     uncompleteSet(slotIndex : number, setIndex : number) : void
@@ -396,7 +478,7 @@ export class ActiveWorkoutController
     skipSet(slotIndex : number, setIndex : number) : void
     {
         this.stopCountdownState(slotIndex, setIndex);
-        this.updateSet(slotIndex, setIndex, (set) => set.copy({ skipped: true, completed: false }));
+        this.updateSet(slotIndex, setIndex, (set) => set.copy({ skipped: true, completed: false, completedAt: null, actualSeconds: null }));
     }
 
     unskipSet(slotIndex : number, setIndex : number) : void
@@ -573,6 +655,77 @@ export class ActiveWorkoutController
         this.subject.value.slots.forEach((_, index) => this.cancelCountdownsIn(index));
     }
 
+    // --- How long a timed set really went ---
+
+    // Opens "How long did you go?" for a timed set, whose target is rarely exactly what was held. A countdown still running is stopped first, because asking means the set is over; the time it had run becomes the suggestion.
+    askActualTime(slotIndex : number, setIndex : number) : void
+    {
+        this.stopCountdownState(slotIndex, setIndex);
+        const entry = this.activeEntry(slotIndex);
+        const set = entry?.sets[setIndex];
+        if (entry == null || set == null)
+        {
+            return;
+        }
+        this.setState((state) => state.copy({ timeCheck: { slotIndex, setIndex, suggestedSeconds: entry.suggestedSeconds(set), askedAt: this.now() } }));
+    }
+
+    // The answer: the set is logged with this time. A set the countdown already finished only has its time corrected, since its rest is already running.
+    confirmTimedSet(seconds : number) : void
+    {
+        const check = this.subject.value.timeCheck;
+        if (check == null || seconds <= 0)
+        {
+            return;
+        }
+        this.setState((state) => state.copy({ timeCheck: null }));
+        const set = this.activeEntry(check.slotIndex)?.sets[check.setIndex];
+        if (set == null)
+        {
+            return;
+        }
+        if (set.completed)
+        {
+            this.updateSet(check.slotIndex, check.setIndex, (current) => current.copy({ actualSeconds: seconds }));
+            return;
+        }
+        this.logSet(check.slotIndex, check.setIndex, seconds, check.askedAt);
+    }
+
+    // "Not done": the set was not performed after all. One the countdown had logged is put back, together with the rest that followed it.
+    rejectTimedSet() : void
+    {
+        const check = this.subject.value.timeCheck;
+        if (check == null)
+        {
+            return;
+        }
+        this.setState((state) => state.copy({ timeCheck: null }));
+        if (this.activeEntry(check.slotIndex)?.sets[check.setIndex]?.completed !== true)
+        {
+            return;
+        }
+        this.clearRestFor(check.slotIndex);
+        this.updateSet(check.slotIndex, check.setIndex, (set) => set.copy({ completed: false, completedAt: null, actualSeconds: null }));
+    }
+
+    // Closing the question without answering leaves the set as it is: a finished countdown stays logged at its target, and a set that was only asked about stays open.
+    dismissTimeCheck() : void
+    {
+        if (this.subject.value.timeCheck != null)
+        {
+            this.setState((state) => state.copy({ timeCheck: null }));
+        }
+    }
+
+    private clearTimeCheckFor(slotIndex : number) : void
+    {
+        if (this.subject.value.timeCheck?.slotIndex === slotIndex)
+        {
+            this.dismissTimeCheck();
+        }
+    }
+
     // --- Rest ---
 
     private maybeStartRest(slotIndex : number) : void
@@ -730,11 +883,14 @@ export class ActiveWorkoutController
         {
             return;
         }
+        // The set is logged at once with its full target, so the rest after it starts on time even with the phone face down. The question that opens lets the user say what they really did. It ended at its deadline, even when the tick that noticed came late because the app was asleep.
         const target = entry.targetSeconds(set);
-        this.updateSet(slotIndex, setIndex, (current) => current.copy({ completed: true, skipped: false, endTimeMillis: null, prepEndMillis: null, remainingSeconds: target }));
+        const now = this.now();
+        const endedAt = Math.min(set.endTimeMillis ?? now, now);
+        this.markSetDone(slotIndex, setIndex, target, endedAt);
         this.deps.cues.timerDone();
-        this.showCue(CueKind.TIMED_SET_DONE);
         this.deps.notifier.alertIfBackgrounded('Set complete', `${entry.exercise.name} · set ${setIndex + 1} done`);
+        this.setState((state) => state.copy({ timeCheck: { slotIndex, setIndex, suggestedSeconds: target, askedAt: endedAt } }));
         this.maybeStartRest(slotIndex);
     }
 
@@ -791,6 +947,7 @@ export class ActiveWorkoutController
     private async finalizeExerciseNow(slotIndex : number) : Promise<void>
     {
         this.cancelCountdownsIn(slotIndex);
+        this.clearTimeCheckFor(slotIndex);
         const slot = this.subject.value.slots[slotIndex];
         if (slot == null)
         {
@@ -804,20 +961,25 @@ export class ActiveWorkoutController
         const results = entry.sets.map((set) =>
         {
             const performed = set.completed && !set.skipped;
-            return new ExerciseSet(entry.resolveValue(set), entry.resolveWeight(set), '', !performed);
+            return new ExerciseSet(entry.resolveValue(set), entry.resolveWeight(set), '', !performed, performed ? set.completedAt : null);
         });
         const performed = results.filter((set) => !set.skipped);
-        const progressEntryId = performed.length > 0 ? await this.deps.repository.recordExerciseResult(this.resultFor(slot, entry, slotIndex, results)) : null;
+        // The exercise's clock stops at the tap, not when the save finishes, and only once the save has worked: a failed save leaves the exercise in progress.
+        const now = this.now();
+        const finishedAt = WorkoutTiming.completionTime(entry.finishedAt, results.map((set) => set.completedAt), now);
+        const progressEntryId = performed.length > 0 ? await this.deps.repository.recordExerciseResult(this.resultFor(slot, entry, slotIndex, results, finishedAt, now)) : null;
         this.clearRestFor(slotIndex);
         this.updateEntry(slotIndex, (current) => current.copy({
             status: performed.length === 0 ? 'SKIPPED' : 'COMPLETED',
             performed: results,
-            progressEntryId
+            progressEntryId,
+            clock: current.clock.stop(now),
+            finishedAt: performed.length === 0 ? current.finishedAt : finishedAt
         }));
     }
 
-    // What completing the exercise stores: the logged session, the performed sets carried forward as the exercise's next defaults, and the chosen option of a slot with alternatives. The repository writes all three in one transaction, so a failure leaves nothing behind for a retry to log twice.
-    private resultFor(slot : SlotState, entry : ExerciseState, slotIndex : number, results : readonly ExerciseSet[]) : ExerciseResult
+    // What completing the exercise stores: the logged session with its times, the performed sets carried forward as the exercise's next defaults, and the chosen option of a slot with alternatives. The repository writes all three in one transaction, so a failure leaves nothing behind for a retry to log twice.
+    private resultFor(slot : SlotState, entry : ExerciseState, slotIndex : number, results : readonly ExerciseSet[], finishedAt : number, now : number) : ExerciseResult
     {
         const exercise = entry.exercise;
         const inputs = entry.sets.map((set, index) =>
@@ -840,11 +1002,14 @@ export class ActiveWorkoutController
                 routineId: this.routineId,
                 scheduleId: this.scheduleId,
                 date: this.subject.value.date,
-                completedAt: this.now(),
+                completedAt: finishedAt,
                 metric: exercise.metric,
                 weightUnit: entry.weightUnit,
                 distanceUnit: entry.distanceUnit,
-                sets: results
+                sets: results,
+                startedAt: entry.startedAt,
+                // An exercise resumed from a session saved before workouts were timed has no start, so its duration is unknown rather than short.
+                durationSeconds: entry.startedAt == null ? null : entry.clock.totalSeconds(now)
             }),
             defaults: PostWorkoutDefaults.build(exercise.metric, inputs, entry.distanceUnit, entry.weightUnit),
             rememberSlot: this.userSettings.rememberAlternativeChoice && slot.hasAlternatives ? slotIndex : null
@@ -859,12 +1024,13 @@ export class ActiveWorkoutController
         {
             return;
         }
-        this.updateEntry(slotIndex, (current) => current.copy({ status: 'ACTIVE', performed: null, progressEntryId: null }));
+        const now = this.now();
+        this.updateEntry(slotIndex, (current) => current.copy({ status: 'ACTIVE', performed: null, progressEntryId: null, clock: current.clock.start(now) }));
         this.deps.repository.revertExerciseResult(entry.progressEntryId, entry.exercise).catch((error : unknown) =>
         {
             console.warn('Reopening the exercise failed', error);
             this.updateEntry(slotIndex, (current) => current.status === 'ACTIVE' && current.progressEntryId == null
-                ? current.copy({ status: 'COMPLETED', performed: entry.performed, progressEntryId: entry.progressEntryId })
+                ? current.copy({ status: 'COMPLETED', performed: entry.performed, progressEntryId: entry.progressEntryId, clock: entry.clock })
                 : current);
             this.report('This exercise could not be reopened. Try again.');
         });
@@ -917,13 +1083,16 @@ export class ActiveWorkoutController
         {
             status = CompletionStatus.PARTIAL;
         }
-        await this.deps.repository.recordCompletion(finalState.date, this.scheduleId, this.routineId, routineName, status);
+        // The workout stops here: the day's outcome records when it began and what the clock at the top had reached.
+        const now = this.now();
+        const times = { startedAt: finalState.startedAt, durationSeconds: finalState.startedAt == null ? null : finalState.clock.totalSeconds(now) };
+        await this.deps.repository.recordCompletion(finalState.date, this.scheduleId, this.routineId, routineName, status, times);
         await this.discardSession(finalState.date);
         this.stopTicker();
         this.deps.timerHost.cancelWake();
         this.scheduledWake = null;
         this.deps.notifier.stop();
-        this.setState((state) => state.copy({ rest: null, finishing: false, finished: true }));
+        this.setState((state) => state.copy({ rest: null, timeCheck: null, finishing: false, finished: true, clock: state.clock.stop(now) }));
     }
 
     // Session writes stop before the row is deleted so a late one cannot bring it back; if the delete fails they resume, because the workout stays open.

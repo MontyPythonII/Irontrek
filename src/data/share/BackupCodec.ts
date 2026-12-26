@@ -5,10 +5,10 @@ import { DAYS_PER_WEEK, Schedule } from '../../domain/model/Schedule';
 import { ProgressEntry, WorkoutCompletion } from '../../domain/model/Tracking';
 import { CompletionStatus } from '../../domain/model/Units';
 import { EMPTY_ARRAY, JsonArray, JsonObject } from './JsonReader';
-import { exerciseFromJson, exerciseToJson, parseOptionalDate, progressBodyFromJson, progressBodyToJson } from './ShareCodec';
+import { exerciseFromJson, exerciseToJson, parseOptionalDate, progressBodyFromJson, progressBodyToJson, timesFromJson, timesToJson } from './ShareCodec';
 
 /*
- * Serialises the whole database to readable JSON for backup files and reads it back. Routines and schedules reference exercises and routines by id rather than embedding copies, keeping files small and relationships exact. The format matches the original app's so backups move freely between the two; the optional uid fields this app adds keep shared plans linked across a restore and are ignored by the original.
+ * Serialises the whole database to readable JSON for backup files and reads it back. Routines and schedules reference exercises and routines by id rather than embedding copies, keeping files small and relationships exact. The format matches the original app's so backups move freely between the two; the optional fields this app adds (uid, which keeps shared plans linked across a restore, and the workout times) are ignored by the original.
  */
 
 const FORMAT_VERSION : number = 1;
@@ -166,7 +166,8 @@ function completionToJson(completion : WorkoutCompletion) : object
         routineId: completion.routineId,
         routineName: completion.routineName,
         status: completion.status.storageKey,
-        completedAt: completion.completedAt
+        completedAt: completion.completedAt,
+        ...timesToJson(completion)
     };
 }
 
@@ -184,13 +185,14 @@ function completionFromJson(json : JsonObject) : WorkoutCompletion | null
         routineId: json.isNull('routineId') ? null : json.optLong('routineId'),
         routineName: json.optString('routineName', ''),
         status,
-        completedAt: json.optLong('completedAt', 0)
+        completedAt: json.optLong('completedAt', 0),
+        ...timesFromJson(json)
     });
 }
 
 function progressToJson(entry : ProgressEntry) : object
 {
-    return { exerciseId: entry.exerciseId, routineId: entry.routineId, ...progressBodyToJson(entry) };
+    return { exerciseId: entry.exerciseId, routineId: entry.routineId, ...progressBodyToJson(entry, true) };
 }
 
 function progressFromJson(json : JsonObject) : ProgressEntry | null

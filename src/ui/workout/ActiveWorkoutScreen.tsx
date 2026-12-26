@@ -4,6 +4,7 @@ import React, { memo, useCallback, useEffect, useRef, useState } from 'react';
 import { Animated, PermissionsAndroid, Platform, Pressable, ScrollView, StyleSheet, View } from 'react-native';
 import { Button, Chip, Icon, IconButton, ProgressBar, Text, TouchableRipple } from 'react-native-paper';
 import * as Formatters from '../../domain/logic/Formatters';
+import * as WorkoutTiming from '../../domain/logic/WorkoutTiming';
 import { ExerciseMetric } from '../../domain/model/Units';
 import { NativeTimerHost, WorkoutCues, WorkoutNotifier } from '../../native/PlatformWorkout';
 import { useAppContainer, useObservable, useViewModel } from '../common/AppContext';
@@ -17,10 +18,12 @@ import { withAlpha } from '../theme/ColorMath';
 import { useAppTheme } from '../theme/AppTheme';
 import { AppIcons } from '../theme/Icons';
 import { ActiveWorkoutController } from './ActiveWorkoutController';
-import { CueKind, ExerciseState, RestState, SetState, SlotState, WorkoutUiState } from './WorkoutModels';
+import { CueKind, ExerciseState, RestState, SetState, SlotState, TimeCheck, WorkoutUiState } from './WorkoutModels';
 
 const KEEP_AWAKE_TAG = 'irontrek-workout';
 const PREP_REFRESH_MILLIS = 200;
+// Twice a second, so the elapsed clock never visibly skips one when a refresh lands late.
+const ELAPSED_REFRESH_MILLIS = 500;
 
 // What a completed set shows in its row: the value, plus the weight when one was lifted.
 export function performedLabel(entry : ExerciseState, set : SetState) : string
@@ -88,6 +91,21 @@ export function timedDisplay(set : SetState, target : number, now : number) : Ti
     }
     const buttonLabel = set.running ? 'Pause' : (paused ? 'Resume' : 'Start');
     return { value, caption, preparing: prepRemaining != null, buttonLabel };
+}
+
+// What a finished exercise's card says about the clock: how long the exercise was in progress and the average time between its sets. Null when nothing was timed, as in a session saved before workouts were.
+export function exerciseTimingLabel(entry : ExerciseState) : string | null
+{
+    const duration = entry.startedAt == null ? null : Math.floor(entry.clock.elapsedMillis / 1000);
+    return Formatters.captionLine(Formatters.timingParts(duration, WorkoutTiming.averageRest(entry.exercise.metric, entry.performed ?? [])));
+}
+
+// What the question about a timed set says under its title, so it is clear which set is being asked about.
+export function timeCheckDescription(state : WorkoutUiState, check : TimeCheck) : string
+{
+    const entry = activeEntry(state, check.slotIndex);
+    const which = entry == null ? `Set ${check.setIndex + 1}` : `${entry.exercise.name}, set ${check.setIndex + 1}`;
+    return `${which}. Enter the time you actually did and that is what gets logged.`;
 }
 
 // Ticks a clock while active so the "get ready" count redraws even though the session state does not change during the prep buffer.
@@ -229,8 +247,10 @@ export function ActiveWorkoutScreen() : React.JSX.Element
         );
     };
 
+    const elapsedClock = state.loading || state.missing ? undefined : <ElapsedClock controller={controller} running={state.clock.running} />;
+
     return (
-        <ScreenScaffold titleContent={titleContent} onBack={() => navigation.goBack()} bottomBar={bottomBar} insetBottom testID="workoutScreen">
+        <ScreenScaffold titleContent={titleContent} onBack={() => navigation.goBack()} actions={elapsedClock} bottomBar={bottomBar} insetBottom testID="workoutScreen">
             {state.slots.length > 0 ? <ProgressBar progress={state.resolvedCount / state.slots.length} testID="workoutProgress" /> : null}
             {state.error != null ? <ErrorBanner message={state.error} onDismiss={() => controller.dismissError()} /> : null}
             {body()}
@@ -278,7 +298,52 @@ export function ActiveWorkoutScreen() : React.JSX.Element
                     onDismiss={() => setDurationDialog(null)}
                 />
             ) : null}
+
+            {state.timeCheck != null ? (
+                <DurationPickerDialog
+                    key={`${state.timeCheck.slotIndex}-${state.timeCheck.setIndex}`}
+                    title="How long did you go?"
+                    description={timeCheckDescription(state, state.timeCheck)}
+                    initialSeconds={state.timeCheck.suggestedSeconds}
+                    allowClear={false}
+                    cancelLabel="Not done"
+                    onCancel={() => controller.rejectTimedSet()}
+                    onConfirm={(seconds) => controller.confirmTimedSet(seconds)}
+                    onDismiss={() => controller.dismissTimeCheck()}
+                />
+            ) : null}
         </ScreenScaffold>
+    );
+}
+
+// The workout's elapsed time in the top bar. It asks the controller's clock instead of counting its own ticks, so it is still right after the phone has been asleep, and it stands still while the clock is stopped.
+function ElapsedClock({ controller, running } : { controller : ActiveWorkoutController; running : boolean }) : React.JSX.Element
+{
+    const theme = useAppTheme();
+    const [seconds, setSeconds] = useState<number>(() => controller.elapsedSeconds());
+    useEffect(() =>
+    {
+        setSeconds(controller.elapsedSeconds());
+        if (!running)
+        {
+            return undefined;
+        }
+        const timer = setInterval(() => setSeconds(controller.elapsedSeconds()), ELAPSED_REFRESH_MILLIS);
+        return () => clearInterval(timer);
+    }, [controller, running]);
+    const label = Formatters.elapsed(seconds);
+    return (
+        <View style={[styles.elapsed, { backgroundColor: theme.colors.secondaryContainer, borderRadius: theme.shapes.small }]} testID="workoutElapsed">
+            <Icon source={AppIcons.schedule} size={18} color={theme.colors.onSecondaryContainer} />
+            <Text
+                variant="titleMedium"
+                style={[styles.elapsedText, { color: theme.colors.onSecondaryContainer }]}
+                accessibilityLabel={`Workout time ${label}`}
+                testID="workoutElapsedValue"
+            >
+                {label}
+            </Text>
+        </View>
     );
 }
 
@@ -485,7 +550,7 @@ function SetRow({ slotIndex, setIndex, entry, set, controller, onEditDuration } 
                 <>
                     <Icon source={AppIcons.checkCircle} size={18} color={theme.colors.primary} />
                     <Text variant="bodyMedium" style={styles.performed} testID={`${tag}-performed`}>{performedLabel(entry, set)}</Text>
-                    <Button mode="text" compact onPress={() => controller.uncompleteSet(slotIndex, setIndex)} testID={`${tag}-edit`}>Edit</Button>
+                    <Button mode="text" compact onPress={() => controller.editSet(slotIndex, setIndex)} testID={`${tag}-edit`}>Edit</Button>
                 </>
             );
         }
@@ -609,6 +674,7 @@ function DoneCard({ slotIndex, entry, onEdit } : { slotIndex : number; entry : E
 {
     const theme = useAppTheme();
     const tag = `slot${slotIndex + 1}`;
+    const timing = exerciseTimingLabel(entry);
     return (
         <AppCard containerColor={withAlpha(theme.colors.primaryContainer, 0.3)} borderColor={withAlpha(theme.colors.primary, 0.4)} testID={`${tag}-done`}>
             <View style={styles.inlineRow}>
@@ -620,6 +686,9 @@ function DoneCard({ slotIndex, entry, onEdit } : { slotIndex : number; entry : E
                     <Text variant="bodySmall" style={{ color: theme.colors.onSurfaceVariant }}>
                         {Formatters.performedSummary(entry.exercise.metric, entry.performed ?? [], entry.weightUnit, entry.distanceUnit)}
                     </Text>
+                    {timing != null
+                        ? <Text variant="bodySmall" style={{ color: theme.colors.onSurfaceVariant }} testID={`${tag}-timing`}>{timing}</Text>
+                        : null}
                 </View>
                 <Button mode="text" onPress={onEdit} testID={`${tag}-edit`}>Edit</Button>
             </View>
@@ -728,6 +797,8 @@ const styles = StyleSheet.create({
     errorBanner: { flexDirection: 'row', alignItems: 'center', paddingLeft: 16, paddingRight: 8, paddingVertical: 4 },
     inlineRow: { flexDirection: 'row', alignItems: 'center' },
     titleBlock: { marginLeft: 12 },
+    elapsed: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 10, paddingVertical: 6, marginRight: 12 },
+    elapsedText: { marginLeft: 6, fontVariant: ['tabular-nums'] },
     optionBlock: { marginTop: 10 },
     choiceLabel: { marginLeft: 4 },
     chipsTop: { marginTop: 4 },

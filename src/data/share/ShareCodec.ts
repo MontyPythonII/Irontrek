@@ -3,7 +3,7 @@ import { Exercise, ExerciseSet, RepRange } from '../../domain/model/Exercise';
 import { LocalDate } from '../../domain/model/LocalDate';
 import { MAX_SLOT_OPTIONS, Routine, RoutineSlot } from '../../domain/model/Routine';
 import { DAYS_PER_WEEK, Schedule } from '../../domain/model/Schedule';
-import { ProgressEntry, ScheduleHistory, WorkoutCompletion } from '../../domain/model/Tracking';
+import { ProgressEntry, ScheduleHistory, WorkoutCompletion, WorkoutTimes } from '../../domain/model/Tracking';
 import { CompletionStatus, DistanceUnit, ExerciseMetric, WeightUnit } from '../../domain/model/Units';
 import { base64UrlDecode, base64UrlEncode, utf8Decode, utf8Encode } from './Bytes';
 import { EMPTY_ARRAY, JsonArray, JsonFormatError, JsonObject } from './JsonReader';
@@ -226,17 +226,53 @@ function withUid(json : Record<string, unknown>, syncId : string) : void
     }
 }
 
-// Shared fields of a logged session, used by both share codes and backups so the two stay in step.
-export function progressBodyToJson(entry : ProgressEntry) : Record<string, unknown>
+// Shared fields of a logged session, used by both share codes and backups so the two stay in step. Workout timing is written only for backups (withTimes): it would lengthen a share code, whose QR form has little room, for something the recipient's charts and calendar do not use.
+export function progressBodyToJson(entry : ProgressEntry, withTimes : boolean = false) : Record<string, unknown>
 {
-    return {
+    const json : Record<string, unknown> = {
         date: entry.date.toString(),
         completedAt: entry.completedAt,
         metric: entry.metric.storageKey,
         weightUnit: entry.weightUnit.storageKey,
         distanceUnit: entry.distanceUnit.storageKey,
-        sets: entry.sets.map((set) => ({ value: set.value, weight: set.weight, skipped: set.skipped }))
+        sets: entry.sets.map((set) =>
+        {
+            const setJson : Record<string, unknown> = { value: set.value, weight: set.weight, skipped: set.skipped };
+            if (withTimes && set.completedAt != null)
+            {
+                setJson.completedAt = set.completedAt;
+            }
+            return setJson;
+        })
     };
+    return withTimes ? { ...json, ...timesToJson(entry) } : json;
+}
+
+// The timing fields are written only when known, so a file without them reads exactly as it did before workouts were timed and older readers see nothing new.
+export function timesToJson(times : WorkoutTimes) : Record<string, unknown>
+{
+    const json : Record<string, unknown> = {};
+    if (times.startedAt != null)
+    {
+        json.startedAt = times.startedAt;
+    }
+    if (times.durationSeconds != null)
+    {
+        json.durationSeconds = times.durationSeconds;
+    }
+    return json;
+}
+
+export function timesFromJson(json : JsonObject) : WorkoutTimes
+{
+    return { startedAt: optionalTime(json, 'startedAt'), durationSeconds: optionalTime(json, 'durationSeconds') };
+}
+
+// A missing, null or negative value means the time was never recorded.
+function optionalTime(json : JsonObject, key : string) : number | null
+{
+    const value = json.isNull(key) ? -1 : json.optLong(key, -1);
+    return value >= 0 ? value : null;
 }
 
 // Null when the date is unreadable, because a session with no day cannot be placed in history.
@@ -248,7 +284,7 @@ export function progressBodyFromJson(json : JsonObject, exerciseId : number, rou
         return null;
     }
     const sets = (json.optJSONArray('sets') ?? EMPTY_ARRAY).objects()
-        .map((set) => new ExerciseSet(set.optDouble('value', 0), set.optDouble('weight', 0), '', set.optBoolean('skipped', false)));
+        .map((set) => new ExerciseSet(set.optDouble('value', 0), set.optDouble('weight', 0), '', set.optBoolean('skipped', false), optionalTime(set, 'completedAt')));
     return new ProgressEntry({
         exerciseId,
         routineId,
@@ -258,7 +294,8 @@ export function progressBodyFromJson(json : JsonObject, exerciseId : number, rou
         metric: ExerciseMetric.fromKey(json.optString('metric')),
         weightUnit: WeightUnit.fromKey(json.optString('weightUnit')),
         distanceUnit: DistanceUnit.fromKey(json.optString('distanceUnit')),
-        sets
+        sets,
+        ...timesFromJson(json)
     });
 }
 
@@ -323,7 +360,15 @@ function historyFromJson(json : JsonObject) : SharedHistory | null
         {
             return [];
         }
-        const completion = new WorkoutCompletion({ date, scheduleId: null, routineId: null, routineName: item.optString('routineName', ''), status, completedAt: item.optLong('completedAt', 0) });
+        const completion = new WorkoutCompletion({
+            date,
+            scheduleId: null,
+            routineId: null,
+            routineName: item.optString('routineName', ''),
+            status,
+            completedAt: item.optLong('completedAt', 0),
+            ...timesFromJson(item)
+        });
         return [{ routineSyncId, completion }];
     });
     return { progress, completions };

@@ -1,3 +1,4 @@
+import { Stopwatch } from '../../../domain/logic/WorkoutTiming';
 import { Exercise, ExerciseSet } from '../../../domain/model/Exercise';
 import { LocalDate } from '../../../domain/model/LocalDate';
 import { Routine, RoutineSlot } from '../../../domain/model/Routine';
@@ -28,9 +29,11 @@ beforeEach(async () =>
     controllers = [];
 });
 
-afterEach(() =>
+afterEach(async () =>
 {
     controllers.forEach((controller) => controller.dispose());
+    // Closing a workout writes its stopped clocks to the session, so the database stays open until that has landed.
+    await Promise.all(controllers.map((controller) => controller.whenIdle()));
     env.executor.close();
     jest.useRealTimers();
 });
@@ -57,6 +60,13 @@ async function advance(millis : number) : Promise<void>
 {
     jest.advanceTimersByTime(millis);
     await flush();
+}
+
+// Moves the repository's clock along with the workout's, for tests that compare the times each of them writes.
+async function pass(millis : number) : Promise<void>
+{
+    env.clock.advance(millis);
+    await advance(millis);
 }
 
 async function liftRoutine() : Promise<Routine>
@@ -299,6 +309,194 @@ describe('ActiveWorkoutController timed sets', () =>
     });
 });
 
+describe('ActiveWorkoutController timed set question', () =>
+{
+    async function plankController() : Promise<ActiveWorkoutController>
+    {
+        const plank = await persistExercise(Exercise.uniform({ name: 'Plank', sets: 2, value: 30, weight: 0, metric: ExerciseMetric.TIME, restSeconds: 60 }));
+        const controller = await open((await persistRoutine('Core', [RoutineSlot.single(plank)])).id);
+        controller.beginExercise(0);
+        return controller;
+    }
+
+    function plankSet(controller : ActiveWorkoutController, setIndex : number) : SetState
+    {
+        return controller.current.slots[0].active.sets[setIndex];
+    }
+
+    it('asks how long a timed set went before logging it, and logs the answer', async () =>
+    {
+        const controller = await plankController();
+        await advance(50_000);
+        controller.completeSet(0, 0);
+        expect(controller.current.timeCheck).toEqual({ slotIndex: 0, setIndex: 0, suggestedSeconds: 30, askedAt: START + 50_000 });
+        expect(plankSet(controller, 0).completed).toBe(false);
+        expect(controller.current.rest).toBeNull();
+        expect(cues.calls).not.toContain('setDone');
+
+        // Answering takes a few seconds; the set still ended when "Done" was tapped, and the rest starts once it is logged.
+        await advance(4000);
+        controller.confirmTimedSet(42);
+        const set = plankSet(controller, 0);
+        expect([set.completed, set.actualSeconds, set.completedAt]).toEqual([true, 42, START + 50_000]);
+        expect(controller.current.slots[0].active.resolveValue(set)).toBe(42);
+        expect(controller.current.timeCheck).toBeNull();
+        expect(controller.current.rest?.endTimeMillis).toBe(START + 54_000 + 60_000);
+        expect(cues.calls).toContain('setDone');
+    });
+
+    it('suggests the time the countdown had run when the set is stopped early', async () =>
+    {
+        const controller = await plankController();
+        controller.startCountdown(0, 0);
+        await advance(3000 + 12_000);
+        controller.completeSet(0, 0);
+        expect(plankSet(controller, 0).running).toBe(false);
+        expect(controller.current.timeCheck?.suggestedSeconds).toBe(12);
+        controller.dismissTimeCheck();
+
+        // Stopped during the "get ready" count, nothing has run yet, so the target is the best guess.
+        controller.startCountdown(0, 1);
+        await advance(1000);
+        controller.completeSet(0, 1);
+        expect(plankSet(controller, 1).running).toBe(false);
+        expect(controller.current.timeCheck?.suggestedSeconds).toBe(30);
+    });
+
+    it('logs a finished countdown at its target, starts the rest, and lets the answer correct the time', async () =>
+    {
+        const controller = await plankController();
+        controller.startCountdown(0, 0);
+        await advance(33_000);
+        let set = plankSet(controller, 0);
+        expect([set.completed, set.actualSeconds, set.completedAt]).toEqual([true, 30, START + 33_000]);
+        expect(controller.current.timeCheck).toEqual({ slotIndex: 0, setIndex: 0, suggestedSeconds: 30, askedAt: START + 33_000 });
+        expect(controller.current.cue).toBeNull();
+        expect(cues.calls).toContain('timerDone');
+        const restEnd = controller.current.rest?.endTimeMillis;
+        expect(restEnd).toBe(START + 93_000);
+
+        await advance(5000);
+        controller.confirmTimedSet(25);
+        set = plankSet(controller, 0);
+        expect([set.completed, set.actualSeconds, set.completedAt]).toEqual([true, 25, START + 33_000]);
+        expect(controller.current.timeCheck).toBeNull();
+        expect(controller.current.rest?.endTimeMillis).toBe(restEnd);
+    });
+
+    it('stamps a countdown that was noticed late with its deadline', async () =>
+    {
+        const controller = await plankController();
+        controller.startCountdown(0, 0);
+        // The app slept through the deadline: no tick ran until the clock was well past it. The first tick ends the "get ready" count and the second finds the set over.
+        jest.setSystemTime(START + 80_000);
+        controller.tick();
+        controller.tick();
+        expect(plankSet(controller, 0).completed).toBe(true);
+        expect(plankSet(controller, 0).completedAt).toBe(START + 33_000);
+    });
+
+    it('puts the set back when the answer is "Not done"', async () =>
+    {
+        const controller = await plankController();
+        controller.startCountdown(0, 0);
+        await advance(33_000);
+        controller.rejectTimedSet();
+        const set = plankSet(controller, 0);
+        expect([set.completed, set.completedAt, set.actualSeconds, set.remainingSeconds]).toEqual([false, null, null, 30]);
+        expect(controller.current.rest).toBeNull();
+        expect(controller.current.timeCheck).toBeNull();
+
+        // A set that was only asked about has nothing to put back.
+        controller.completeSet(0, 1);
+        controller.rejectTimedSet();
+        expect(plankSet(controller, 1).completed).toBe(false);
+        expect(controller.current.timeCheck).toBeNull();
+    });
+
+    it('leaves the set as it is when the question is closed without an answer', async () =>
+    {
+        const controller = await plankController();
+        controller.completeSet(0, 0);
+        controller.dismissTimeCheck();
+        expect(plankSet(controller, 0).completed).toBe(false);
+        expect(controller.current.timeCheck).toBeNull();
+
+        controller.startCountdown(0, 1);
+        await advance(33_000);
+        controller.dismissTimeCheck();
+        expect([plankSet(controller, 1).completed, plankSet(controller, 1).actualSeconds]).toEqual([true, 30]);
+    });
+
+    it('ignores an answer of no time at all', async () =>
+    {
+        const controller = await plankController();
+        controller.completeSet(0, 0);
+        controller.confirmTimedSet(0);
+        expect(plankSet(controller, 0).completed).toBe(false);
+        expect(controller.current.timeCheck).not.toBeNull();
+    });
+
+    it('asks again when a logged timed set is edited, without moving the set or its rest', async () =>
+    {
+        const controller = await plankController();
+        controller.completeSet(0, 0);
+        controller.confirmTimedSet(42);
+        const restEnd = controller.current.rest?.endTimeMillis;
+        await advance(10_000);
+        controller.editSet(0, 0);
+        expect(controller.current.timeCheck?.suggestedSeconds).toBe(42);
+        expect(plankSet(controller, 0).completed).toBe(true);
+        controller.confirmTimedSet(35);
+        const set = plankSet(controller, 0);
+        expect([set.completed, set.actualSeconds, set.completedAt]).toEqual([true, 35, START]);
+        expect(controller.current.rest?.endTimeMillis).toBe(restEnd);
+    });
+
+    it('records the time actually done and carries it forward as the next target', async () =>
+    {
+        const controller = await plankController();
+        controller.completeSet(0, 0);
+        controller.confirmTimedSet(42);
+        controller.completeSet(0, 1);
+        controller.confirmTimedSet(20);
+        await controller.finalizeExercise(0);
+        const [logged] = await env.repository.getAllProgress();
+        expect(logged.sets.map((set) => set.value)).toEqual([42, 20]);
+        const plank = (await env.repository.getExercise(logged.exerciseId)) as Exercise;
+        expect(plank.sets.map((set) => set.value)).toEqual([42, 20]);
+    });
+
+    it('keeps the answer when the workout is closed and resumed', async () =>
+    {
+        const first = await plankController();
+        await advance(20_000);
+        first.completeSet(0, 0);
+        first.confirmTimedSet(42);
+        first.dispose();
+        await first.whenIdle();
+        const second = await open(first.current.routine?.id ?? 0);
+        const set = second.current.slots[0].active.sets[0];
+        expect([set.completed, set.actualSeconds, set.completedAt]).toEqual([true, 42, START + 20_000]);
+        expect(second.current.timeCheck).toBeNull();
+    });
+
+    it('closes the question when its exercise is skipped, switched or finished', async () =>
+    {
+        const controller = await plankController();
+        controller.completeSet(0, 0);
+        controller.skipExercise(0);
+        expect(controller.current.timeCheck).toBeNull();
+
+        controller.undoSkip(0);
+        controller.beginExercise(0);
+        controller.completeSet(0, 0);
+        expect(controller.current.timeCheck).not.toBeNull();
+        await controller.finishWorkout();
+        expect(controller.current.timeCheck).toBeNull();
+    });
+});
+
 describe('ActiveWorkoutController finishing', () =>
 {
     it('records progress, carries defaults forward, and remembers the chosen option', async () =>
@@ -315,7 +513,7 @@ describe('ActiveWorkoutController finishing', () =>
         await controller.finalizeExercise(1);
         const entry = controller.current.slots[1].active;
         expect(entry.status).toBe('COMPLETED');
-        expect(entry.performed).toEqual([new ExerciseSet(12, 102.5, '', false), new ExerciseSet(10, 90, '', false), new ExerciseSet(10, 90, '', true)]);
+        expect(entry.performed).toEqual([new ExerciseSet(12, 102.5, '', false, START), new ExerciseSet(10, 90, '', false, START), new ExerciseSet(10, 90, '', true)]);
         const progress = await env.repository.getAllProgress();
         expect(progress).toHaveLength(1);
         expect(progress[0].id).toBe(entry.progressEntryId);
@@ -406,6 +604,226 @@ describe('ActiveWorkoutController resume', () =>
     });
 });
 
+describe('ActiveWorkoutController timing', () =>
+{
+    function benchEntry(controller : ActiveWorkoutController) : ExerciseState
+    {
+        return controller.current.slots[0].active;
+    }
+
+    it('starts the workout clock when the workout opens', async () =>
+    {
+        const controller = await open((await liftRoutine()).id);
+        expect(controller.current.startedAt).toBe(START);
+        expect(controller.current.clock).toEqual(new Stopwatch(0, START));
+        expect(controller.elapsedSeconds()).toBe(0);
+        await advance(75_400);
+        expect(controller.elapsedSeconds()).toBe(75);
+    });
+
+    it('times each set, and the exercise from Start to Complete', async () =>
+    {
+        const controller = await open((await liftRoutine()).id);
+        await advance(10_000);
+        controller.beginExercise(0);
+        await advance(30_000);
+        controller.completeSet(0, 0);
+        await advance(100_000);
+        controller.completeSet(0, 1);
+        await advance(5000);
+        await controller.finalizeExercise(0);
+        const entry = benchEntry(controller);
+        expect([entry.startedAt, entry.finishedAt]).toEqual([START + 10_000, START + 145_000]);
+        expect(entry.clock).toEqual(new Stopwatch(135_000, null));
+        const [logged] = await env.repository.getAllProgress();
+        expect([logged.startedAt, logged.completedAt, logged.durationSeconds]).toEqual([START + 10_000, START + 145_000, 135]);
+        expect(logged.sets.map((set) => set.completedAt)).toEqual([START + 40_000, START + 140_000]);
+    });
+
+    it('records when the workout started, when it stopped and how long it ran', async () =>
+    {
+        const controller = await open((await liftRoutine()).id);
+        controller.beginExercise(0);
+        controller.completeSet(0, 0);
+        await pass(125_900);
+        await controller.finishWorkout();
+        const [completion] = await env.repository.getCompletionsForDate(today);
+        expect([completion.startedAt, completion.completedAt, completion.durationSeconds]).toEqual([START, START + 125_900, 125]);
+        expect(controller.current.clock.running).toBe(false);
+        await advance(60_000);
+        expect(controller.elapsedSeconds()).toBe(125);
+    });
+
+    it('stops the clocks while the workout is closed and carries on when it is resumed', async () =>
+    {
+        const routine = await liftRoutine();
+        const first = await open(routine.id);
+        await advance(20_000);
+        first.beginExercise(0);
+        await advance(40_000);
+        first.completeSet(0, 0);
+        first.dispose();
+        await first.whenIdle();
+
+        await advance(600_000);
+        const second = await open(routine.id);
+        expect(second.current.startedAt).toBe(START);
+        expect(second.elapsedSeconds()).toBe(60);
+        expect(benchEntry(second).clock.totalSeconds(Date.now())).toBe(40);
+        await advance(30_000);
+        expect(second.elapsedSeconds()).toBe(90);
+        second.completeSet(0, 1);
+        await second.finalizeExercise(0);
+        const [logged] = await env.repository.getAllProgress();
+        expect([logged.startedAt, logged.durationSeconds]).toEqual([START + 20_000, 70]);
+        expect(logged.sets.map((set) => set.completedAt)).toEqual([START + 60_000, START + 690_000]);
+    });
+
+    it('leaves nothing to resume when a workout is opened and closed untouched', async () =>
+    {
+        const routine = await liftRoutine();
+        const controller = await open(routine.id);
+        await advance(5000);
+        controller.dispose();
+        await controller.whenIdle();
+        expect(await env.repository.loadSession(routine.id, today)).toBeNull();
+    });
+
+    it('keeps the clocks going when the app was killed instead of closed', async () =>
+    {
+        const routine = await liftRoutine();
+        const first = await open(routine.id);
+        first.beginExercise(0);
+        await first.whenIdle();
+        // A killed process never gets to close its workout, so nothing stops the clocks in the saved session.
+        controllers.splice(controllers.indexOf(first), 1);
+        await advance(120_000);
+        const second = await open(routine.id);
+        expect(second.current.startedAt).toBe(START);
+        expect(second.elapsedSeconds()).toBe(120);
+        expect(benchEntry(second).clock.totalSeconds(Date.now())).toBe(120);
+    });
+
+    it('restamps a set ticked off too early, but keeps a corrected set where it was once the workout moved on', async () =>
+    {
+        const controller = await open((await liftRoutine()).id);
+        controller.beginExercise(0);
+        await advance(30_000);
+        controller.completeSet(0, 0);
+        await advance(5000);
+        controller.editSet(0, 0);
+        expect(benchEntry(controller).sets[0].completed).toBe(false);
+        await advance(20_000);
+        controller.completeSet(0, 0);
+        expect(benchEntry(controller).sets[0].completedAt).toBe(START + 55_000);
+
+        await advance(60_000);
+        controller.completeSet(0, 1);
+        controller.editSet(0, 0);
+        controller.setValueText(0, 0, '7');
+        await advance(40_000);
+        controller.completeSet(0, 0);
+        expect(benchEntry(controller).sets.map((set) => set.completedAt)).toEqual([START + 55_000, START + 115_000]);
+    });
+
+    it('forgets the time of a set that is skipped after all', async () =>
+    {
+        const controller = await open((await liftRoutine()).id);
+        controller.beginExercise(0);
+        controller.completeSet(0, 0);
+        controller.skipSet(0, 0);
+        expect(benchEntry(controller).sets[0].completedAt).toBeNull();
+    });
+
+    it('keeps the first finish time when a reopened exercise only has a number corrected', async () =>
+    {
+        const controller = await open((await liftRoutine()).id);
+        controller.beginExercise(0);
+        await advance(30_000);
+        controller.completeSet(0, 0);
+        await advance(30_000);
+        controller.completeSet(0, 1);
+        await controller.finalizeExercise(0);
+
+        await advance(3_600_000);
+        controller.reopenExercise(0);
+        await flush();
+        controller.editSet(0, 1);
+        controller.setValueText(0, 1, '6');
+        controller.completeSet(0, 1);
+        await advance(10_000);
+        await controller.finalizeExercise(0);
+        const [logged] = await env.repository.getAllProgress();
+        expect(logged.completedAt).toBe(START + 60_000);
+        expect(logged.sets.map((set) => [set.value, set.completedAt])).toEqual([[8, START + 30_000], [6, START + 60_000]]);
+        expect(logged.durationSeconds).toBe(70);
+    });
+
+    it('moves the finish time when a set is done after the exercise was reopened', async () =>
+    {
+        const controller = await open((await liftRoutine()).id);
+        controller.beginExercise(0);
+        await advance(30_000);
+        controller.completeSet(0, 0);
+        controller.skipSet(0, 1);
+        await controller.finalizeExercise(0);
+
+        await advance(300_000);
+        controller.reopenExercise(0);
+        await flush();
+        controller.unskipSet(0, 1);
+        await advance(45_000);
+        controller.completeSet(0, 1);
+        await controller.finalizeExercise(0);
+        const [logged] = await env.repository.getAllProgress();
+        expect(logged.completedAt).toBe(START + 375_000);
+        expect(logged.sets.map((set) => set.completedAt)).toEqual([START + 30_000, START + 375_000]);
+    });
+
+    it('counts an alternative only while it is the one in progress', async () =>
+    {
+        const controller = await open((await liftRoutine()).id);
+        controller.beginExercise(1);
+        await advance(20_000);
+        controller.selectOption(1, 1);
+        expect(controller.current.slots[1].entries.get(0)?.clock).toEqual(new Stopwatch(20_000, null));
+        controller.beginExercise(1);
+        await advance(15_000);
+        controller.selectOption(1, 0);
+        await advance(5000);
+        const slot = controller.current.slots[1];
+        expect(slot.active.exercise.name).toBe('Incline');
+        expect(slot.active.clock.totalSeconds(Date.now())).toBe(25);
+        expect(slot.entries.get(1)?.clock).toEqual(new Stopwatch(15_000, null));
+        expect(slot.entries.get(1)?.startedAt).toBe(START + 20_000);
+    });
+
+    it('stops an exercise\'s clock while it is skipped and keeps its first start', async () =>
+    {
+        const controller = await open((await liftRoutine()).id);
+        controller.beginExercise(0);
+        await advance(10_000);
+        controller.skipExercise(0);
+        await advance(50_000);
+        expect(benchEntry(controller).clock).toEqual(new Stopwatch(10_000, null));
+        controller.undoSkip(0);
+        controller.beginExercise(0);
+        await advance(5000);
+        expect(benchEntry(controller).startedAt).toBe(START);
+        expect(benchEntry(controller).clock.totalSeconds(Date.now())).toBe(15);
+    });
+
+    it('leaves the duration of an exercise that was never started unknown', async () =>
+    {
+        const controller = await open((await liftRoutine()).id);
+        controller.completeSet(0, 0);
+        controller.completeSet(0, 1);
+        await controller.finalizeExercise(0);
+        const [logged] = await env.repository.getAllProgress();
+        expect([logged.startedAt, logged.durationSeconds]).toEqual([null, null]);
+    });
+});
+
 describe('ActiveWorkoutController audit fixes', () =>
 {
     async function timedController(sets : number, seconds : number, restSeconds : number, ...alternatives : string[]) : Promise<ActiveWorkoutController>
@@ -458,6 +876,7 @@ describe('ActiveWorkoutController audit fixes', () =>
     {
         const controller = await timedController(2, 30, 20);
         controller.completeSet(0, 0);
+        controller.confirmTimedSet(30);
         expect(controller.current.rest?.targetSeconds).toBe(20);
         controller.startCountdown(0, 1);
         expect(controller.current.rest).toBeNull();
@@ -717,6 +1136,44 @@ describe('SessionCodec', () =>
         expect(restored.selectedIndex).toBe(1);
         expect(restored.active.sets[0].weightText).toBe('45');
         expect(restored.active.sets[1].skipped).toBe(true);
+        // Such a payload was never timed: the workout has no clock to resume and its sets and exercises carry no times.
+        expect(SessionCodec.timing(kotlinPayload)).toBeNull();
+        expect([restored.active.startedAt, restored.active.finishedAt, restored.active.sets[0].completedAt, restored.active.sets[0].actualSeconds]).toEqual([null, null, null, null]);
+        expect(restored.active.clock).toEqual(Stopwatch.ZERO);
+    });
+
+    it('keeps the workout\'s clock, and each exercise\'s and set\'s times', () =>
+    {
+        const plank = Exercise.uniform({ name: 'Plank', sets: 2, value: 30, weight: 0, metric: ExerciseMetric.TIME }).copy({ id: 13 });
+        const active = entry(plank).copy({
+            status: 'ACTIVE',
+            startedAt: 5000,
+            finishedAt: 9000,
+            clock: new Stopwatch(4000, 12_000),
+            sets: [
+                new SetState({ defaultValue: 30, defaultWeight: 0, note: '', completed: true, completedAt: 8000, actualSeconds: 42 }),
+                new SetState({ defaultValue: 30, defaultWeight: 0, note: '' })
+            ],
+            performed: [new ExerciseSet(42, 0, '', false, 8000), new ExerciseSet(30, 0, '', true)]
+        });
+        const payload = SessionCodec.encode(1, [new SlotState([plank], 0, new Map([[0, active]]))], { startedAt: 1000, clock: new Stopwatch(60_000, null) });
+        expect(SessionCodec.timing(payload)).toEqual({ startedAt: 1000, clock: new Stopwatch(60_000, null) });
+        const restored = restore(payload, plank).active;
+        expect([restored.startedAt, restored.finishedAt]).toEqual([5000, 9000]);
+        expect(restored.clock).toEqual(new Stopwatch(4000, 12_000));
+        expect([restored.sets[0].completedAt, restored.sets[0].actualSeconds]).toEqual([8000, 42]);
+        expect([restored.sets[1].completedAt, restored.sets[1].actualSeconds]).toEqual([null, null]);
+        expect(restored.performed?.map((set) => set.completedAt)).toEqual([8000, null]);
+    });
+
+    it('writes no timing keys for a workout that has none, and reads junk as untimed', () =>
+    {
+        const payload = SessionCodec.encode(5, [new SlotState([pullUps], 0, new Map([[0, entry(pullUps)]]))]);
+        expect(payload).not.toMatch(/startedAt|finishedAt|elapsed|runningSince|activeMillis|activeSince|completedAt|actual/);
+        expect(SessionCodec.timing(payload)).toBeNull();
+        expect(SessionCodec.timing('not json')).toBeNull();
+        expect(SessionCodec.timing('{"routineId":5,"startedAt":-3,"slots":[]}')).toBeNull();
+        expect(SessionCodec.timing('{"routineId":5,"startedAt":7,"runningSince":9,"slots":[]}')).toEqual({ startedAt: 7, clock: new Stopwatch(0, 9) });
     });
 });
 

@@ -2,6 +2,18 @@ import { ExerciseSet } from './Exercise';
 import { LocalDate } from './LocalDate';
 import { CompletionStatus, DistanceUnit, ExerciseMetric, WeightUnit } from './Units';
 
+/*
+ * WorkoutTimes
+ * When a routine or an exercise was started and how long it ran on the workout clock, which stops while the workout is closed. Both are null for anything logged before workouts were timed.
+ */
+export interface WorkoutTimes
+{
+    readonly startedAt : number | null;
+    readonly durationSeconds : number | null;
+}
+
+export const UNTIMED : WorkoutTimes = { startedAt: null, durationSeconds: null };
+
 export interface WorkoutCompletionFields
 {
     id : number;
@@ -11,11 +23,15 @@ export interface WorkoutCompletionFields
     routineName : string;
     status : CompletionStatus;
     completedAt : number;
+    startedAt : number | null;
+    durationSeconds : number | null;
 }
+
+type TimedInit<Fields> = Omit<Fields, 'id' | 'startedAt' | 'durationSeconds'> & { id? : number; startedAt? : number | null; durationSeconds? : number | null };
 
 /*
  * WorkoutCompletion
- * Outcome of one routine on one calendar day. The routine id is kept for exact attribution and the name is snapshotted so history survives renames and deletions.
+ * Outcome of one routine on one calendar day. The routine id is kept for exact attribution and the name is snapshotted so history survives renames and deletions. completedAt is when the workout was finished; startedAt and durationSeconds say when it began and how long it ran.
  */
 export class WorkoutCompletion implements WorkoutCompletionFields
 {
@@ -26,8 +42,10 @@ export class WorkoutCompletion implements WorkoutCompletionFields
     readonly routineName : string;
     readonly status : CompletionStatus;
     readonly completedAt : number;
+    readonly startedAt : number | null;
+    readonly durationSeconds : number | null;
 
-    constructor(init : Omit<WorkoutCompletionFields, 'id'> & { id? : number })
+    constructor(init : TimedInit<WorkoutCompletionFields>)
     {
         this.id = init.id ?? 0;
         this.date = init.date;
@@ -36,6 +54,24 @@ export class WorkoutCompletion implements WorkoutCompletionFields
         this.routineName = init.routineName;
         this.status = init.status;
         this.completedAt = init.completedAt;
+        this.startedAt = init.startedAt ?? null;
+        this.durationSeconds = init.durationSeconds ?? null;
+    }
+
+    copy(changes : Partial<WorkoutCompletionFields>) : WorkoutCompletion
+    {
+        return new WorkoutCompletion({
+            id: this.id,
+            date: this.date,
+            scheduleId: this.scheduleId,
+            routineId: this.routineId,
+            routineName: this.routineName,
+            status: this.status,
+            completedAt: this.completedAt,
+            startedAt: this.startedAt,
+            durationSeconds: this.durationSeconds,
+            ...changes
+        });
     }
 }
 
@@ -51,11 +87,13 @@ export interface ProgressEntryFields
     weightUnit : WeightUnit;
     distanceUnit : DistanceUnit;
     sets : readonly ExerciseSet[];
+    startedAt : number | null;
+    durationSeconds : number | null;
 }
 
 /*
  * ProgressEntry
- * One logged performance of an exercise with its per-set results. Metric and units are snapshotted at log time so later edits to the exercise cannot relabel old history.
+ * One logged performance of an exercise with its per-set results. Metric and units are snapshotted at log time so later edits to the exercise cannot relabel old history. completedAt is when the exercise was completed; startedAt and durationSeconds say when it was begun and how long it was the exercise in progress.
  */
 export class ProgressEntry implements ProgressEntryFields
 {
@@ -69,8 +107,10 @@ export class ProgressEntry implements ProgressEntryFields
     readonly weightUnit : WeightUnit;
     readonly distanceUnit : DistanceUnit;
     readonly sets : readonly ExerciseSet[];
+    readonly startedAt : number | null;
+    readonly durationSeconds : number | null;
 
-    constructor(init : Omit<ProgressEntryFields, 'id'> & { id? : number })
+    constructor(init : TimedInit<ProgressEntryFields>)
     {
         this.id = init.id ?? 0;
         this.exerciseId = init.exerciseId;
@@ -82,6 +122,8 @@ export class ProgressEntry implements ProgressEntryFields
         this.weightUnit = init.weightUnit;
         this.distanceUnit = init.distanceUnit;
         this.sets = init.sets;
+        this.startedAt = init.startedAt ?? null;
+        this.durationSeconds = init.durationSeconds ?? null;
     }
 
     copy(changes : Partial<ProgressEntryFields>) : ProgressEntry
@@ -97,6 +139,8 @@ export class ProgressEntry implements ProgressEntryFields
             weightUnit: this.weightUnit,
             distanceUnit: this.distanceUnit,
             sets: this.sets,
+            startedAt: this.startedAt,
+            durationSeconds: this.durationSeconds,
             ...changes
         });
     }

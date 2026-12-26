@@ -96,6 +96,8 @@ export interface CompletionRow
     routineName : string;
     status : string;
     completedAt : number;
+    startedAt : number | null;
+    durationSeconds : number | null;
 }
 
 export interface ProgressRow
@@ -109,6 +111,8 @@ export interface ProgressRow
     metric : string;
     weightUnit : string;
     distanceUnit : string;
+    startedAt : number | null;
+    durationSeconds : number | null;
 }
 
 export interface ProgressSetRow
@@ -119,6 +123,7 @@ export interface ProgressSetRow
     value : number;
     weight : number;
     skipped : number;
+    completedAt : number | null;
 }
 
 export function groupBy<T, K>(items : readonly T[], key : (item : T) => K) : Map<K, T[]>
@@ -214,7 +219,9 @@ export function completionToDomain(row : CompletionRow, today : LocalDate) : Wor
         routineId: row.routineId,
         routineName: row.routineName,
         status: CompletionStatus.fromKey(row.status) ?? CompletionStatus.SKIPPED,
-        completedAt: row.completedAt
+        completedAt: row.completedAt,
+        startedAt: row.startedAt ?? null,
+        durationSeconds: row.durationSeconds ?? null
     });
 }
 
@@ -230,6 +237,8 @@ export function progressToDomain(row : ProgressRow, sets : readonly ProgressSetR
         metric: ExerciseMetric.fromKey(row.metric),
         weightUnit: WeightUnit.fromKey(row.weightUnit),
         distanceUnit: DistanceUnit.fromKey(row.distanceUnit),
-        sets: sortedBy(sets, (set) => set.setNumber).map((set) => new ExerciseSet(set.value, set.weight, '', fromSqlBoolean(set.skipped)))
+        sets: sortedBy(sets, (set) => set.setNumber).map((set) => new ExerciseSet(set.value, set.weight, '', fromSqlBoolean(set.skipped), set.completedAt ?? null)),
+        startedAt: row.startedAt ?? null,
+        durationSeconds: row.durationSeconds ?? null
     });
 }

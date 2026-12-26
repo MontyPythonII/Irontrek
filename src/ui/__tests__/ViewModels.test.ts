@@ -551,6 +551,19 @@ describe('HomeViewModel', () =>
         // Tomorrow stays in the strip even as a rest day so it always has an anchor.
         expect(state.upcoming.map((day) => [day.date.toString(), day.routines.length])).toEqual([['2026-10-05', 0], ['2026-10-06', 1]]);
     });
+
+    it('carries how long a finished workout ran, and nothing for one that was not timed', async () =>
+    {
+        const squat = await saveExercise('Squat');
+        const legs = await saveRoutine('Legs', [squat]);
+        const core = await saveRoutine('Core', [squat]);
+        const id = await env.repository.saveSchedule(new Schedule({ name: 'Plan', startDate: today, days: [[legs, core], [], [], [], [], [], []] }));
+        await env.repository.setActiveSchedule(id);
+        await env.repository.recordCompletion(today, id, legs.id, 'Legs', CompletionStatus.COMPLETED, { startedAt: 1000, durationSeconds: 2650 });
+        await env.repository.recordCompletion(today, id, core.id, 'Core', CompletionStatus.COMPLETED);
+        const state = await firstValue(new HomeViewModel(env.repository, env.settings).uiState);
+        expect(state.todayRoutines.map((item) => [item.routine.name, item.durationSeconds])).toEqual([['Legs', 2650], ['Core', null]]);
+    });
 });
 
 describe('Progress view models', () =>
@@ -604,6 +617,8 @@ describe('Progress view models', () =>
             ['Arms', true, 1]
         ]);
         expect(state.sections[0]?.status).toBe(CompletionStatus.PARTIAL);
+        // Each section keeps the outcome it was built from, which is where the workout's times come from; a routine that was never submitted has none.
+        expect(state.sections.map((section) => section.completion)).toEqual([completions[0], completions[1], null]);
         expect(state.sections[0]?.notDone.map((exercise) => exercise.name)).toEqual(['Lunge']);
         // Unplanned routines come in completion order, then by logged entries; one that was not submitted does not list what is missing.
         expect(state.sections[2]?.notDone).toEqual([]);

@@ -11,12 +11,13 @@ import { Disposable } from '../common/AppContext';
 
 /*
  * TodayRoutine
- * One of today's scheduled routines together with its recorded outcome and whether a paused session is waiting to be resumed.
+ * One of today's scheduled routines together with its recorded outcome, how long the workout ran when that was timed, and whether a paused session is waiting to be resumed.
  */
 export interface TodayRoutine
 {
     routine : Routine;
     status : CompletionStatus | null;
+    durationSeconds : number | null;
     inProgress : boolean;
 }
 
@@ -103,11 +104,16 @@ export class HomeViewModel implements Disposable
             (schedule, completions, sessionRoutineIds, routines) : HomeUiState =>
             {
                 const scheduledToday = schedule?.routinesFor(today) ?? [];
-                const todayRoutines = scheduledToday.map((routine) : TodayRoutine => ({
-                    routine,
-                    status: DayStatus.statusFor(routine, completions),
-                    inProgress: sessionRoutineIds.has(routine.id)
-                }));
+                const todayRoutines = scheduledToday.map((routine) : TodayRoutine =>
+                {
+                    const completion = DayStatus.completionFor(routine, completions);
+                    return {
+                        routine,
+                        status: completion?.status ?? null,
+                        durationSeconds: completion?.durationSeconds ?? null,
+                        inProgress: sessionRoutineIds.has(routine.id)
+                    };
+                });
                 return {
                     loading: false,
                     schedule,

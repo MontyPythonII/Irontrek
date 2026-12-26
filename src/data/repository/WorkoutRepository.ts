@@ -5,7 +5,7 @@ import { Exercise, ExerciseSet } from '../../domain/model/Exercise';
 import { LocalDate } from '../../domain/model/LocalDate';
 import { Routine, RoutineSlot } from '../../domain/model/Routine';
 import { Schedule } from '../../domain/model/Schedule';
-import { ProgressEntry, ProgressSummary, ScheduleHistory, SparklinePoint, WorkoutCompletion } from '../../domain/model/Tracking';
+import { ProgressEntry, ProgressSummary, ScheduleHistory, SparklinePoint, UNTIMED, WorkoutCompletion, WorkoutTimes } from '../../domain/model/Tracking';
 import { CompletionStatus, DistanceUnit, WeightUnit } from '../../domain/model/Units';
 import { AppDatabase } from '../db/AppDatabase';
 import {
@@ -393,10 +393,11 @@ export class WorkoutRepository
         return this.db.read((sql) => this.loadCompletions(sql, 'dateKey = ?', [date.toString()]));
     }
 
-    // Records the outcome of a routine for a day, replacing any earlier outcome for the same routine on that day.
-    async recordCompletion(date : LocalDate, scheduleId : number | null, routineId : number | null, routineName : string, status : CompletionStatus) : Promise<void>
+    // Records the outcome of a routine for a day, replacing any earlier outcome for the same routine on that day. times says when the workout began and how long it ran; the outcome is stamped with the current time as the moment it stopped.
+    async recordCompletion(date : LocalDate, scheduleId : number | null, routineId : number | null, routineName : string, status : CompletionStatus, times : WorkoutTimes = UNTIMED) : Promise<void>
     {
-        await this.db.write(['workout_completions'], (sql) => this.recordCompletionTx(sql, date, scheduleId, routineId, routineName, status));
+        const completion = new WorkoutCompletion({ date, scheduleId, routineId, routineName, status, completedAt: this.clock(), startedAt: times.startedAt, durationSeconds: times.durationSeconds });
+        await this.db.write(['workout_completions'], (sql) => this.recordCompletionTx(sql, completion));
     }
 
     // --- Progress ---
@@ -663,8 +664,8 @@ export class WorkoutRepository
             {
                 const routineId = completion.routineId == null ? null : (routineIds.get(completion.routineId) ?? null);
                 // A backup that predates the field carries no time, in which case the restore time is the best there is.
-                const completedAt = completion.completedAt > 0 ? completion.completedAt : undefined;
-                await this.recordCompletionTx(sql, completion.date, null, routineId, completion.routineName, completion.status, completedAt);
+                const completedAt = completion.completedAt > 0 ? completion.completedAt : this.clock();
+                await this.recordCompletionTx(sql, completion.copy({ id: 0, scheduleId: null, routineId, completedAt }));
             }
             for (const entry of progress)
             {
@@ -817,40 +818,58 @@ export class WorkoutRepository
         return id;
     }
 
-    // completedAt defaults to now; imported history passes the sender's original time.
-    private async recordCompletionTx(sql : SqlExecutor, date : LocalDate, scheduleId : number | null, routineId : number | null, routineName : string, status : CompletionStatus, completedAt? : number) : Promise<void>
+    // Stores the outcome exactly as given, times included, so imported and restored history keeps the sender's. The completion's own id is ignored: the row it replaces is found by day and routine.
+    private async recordCompletionTx(sql : SqlExecutor, completion : WorkoutCompletion) : Promise<void>
     {
-        const key = date.toString();
+        const key = completion.date.toString();
+        const routineId = completion.routineId;
         // A routine is matched by id when it still exists, otherwise by its name snapshot, so re-submitting replaces instead of duplicating.
         const existing = await sql.first<CompletionRow>(
             'SELECT * FROM workout_completions WHERE dateKey = ? AND ((? IS NOT NULL AND routineId = ?) OR (? IS NULL AND routineId IS NULL AND routineName = ?)) LIMIT 1',
-            [key, routineId, routineId, routineId, routineName]
+            [key, routineId, routineId, routineId, completion.routineName]
         );
-        const now = completedAt ?? this.clock();
+        const outcome = [completion.scheduleId, completion.routineName, completion.status.storageKey, completion.completedAt, completion.startedAt, completion.durationSeconds];
         if (existing == null)
         {
             await sql.run(
-                'INSERT INTO workout_completions (dateKey, scheduleId, routineId, routineName, status, completedAt) VALUES (?, ?, ?, ?, ?, ?)',
-                [key, scheduleId, routineId, routineName, status.storageKey, now]
+                'INSERT INTO workout_completions (dateKey, routineId, scheduleId, routineName, status, completedAt, startedAt, durationSeconds) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+                [key, routineId, ...outcome]
             );
         }
         else
         {
-            await sql.run('UPDATE workout_completions SET scheduleId = ?, routineName = ?, status = ?, completedAt = ? WHERE id = ?', [scheduleId, routineName, status.storageKey, now, existing.id]);
+            await sql.run(
+                'UPDATE workout_completions SET scheduleId = ?, routineName = ?, status = ?, completedAt = ?, startedAt = ?, durationSeconds = ? WHERE id = ?',
+                [...outcome, existing.id]
+            );
         }
     }
 
     private async recordProgressTx(sql : SqlExecutor, entry : ProgressEntry) : Promise<number>
     {
         const result = await sql.run(
-            'INSERT INTO exercise_progress (exerciseId, routineId, scheduleId, dateKey, completedAt, metric, weightUnit, distanceUnit) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-            [entry.exerciseId, entry.routineId, entry.scheduleId, entry.date.toString(), entry.completedAt, entry.metric.storageKey, entry.weightUnit.storageKey, entry.distanceUnit.storageKey]
+            'INSERT INTO exercise_progress (exerciseId, routineId, scheduleId, dateKey, completedAt, metric, weightUnit, distanceUnit, startedAt, durationSeconds) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            [
+                entry.exerciseId,
+                entry.routineId,
+                entry.scheduleId,
+                entry.date.toString(),
+                entry.completedAt,
+                entry.metric.storageKey,
+                entry.weightUnit.storageKey,
+                entry.distanceUnit.storageKey,
+                entry.startedAt,
+                entry.durationSeconds
+            ]
         );
         const id = result.lastInsertRowId;
         for (let index = 0; index < entry.sets.length; index++)
         {
             const set = entry.sets[index];
-            await sql.run('INSERT INTO progress_sets (progressId, setNumber, value, weight, skipped) VALUES (?, ?, ?, ?, ?)', [id, index, set.value, set.weight, toSqlBoolean(set.skipped)]);
+            await sql.run(
+                'INSERT INTO progress_sets (progressId, setNumber, value, weight, skipped, completedAt) VALUES (?, ?, ?, ?, ?, ?)',
+                [id, index, set.value, set.weight, toSqlBoolean(set.skipped), set.completedAt]
+            );
         }
         return id;
     }
@@ -942,8 +961,7 @@ export class WorkoutRepository
             const routineId = routineIds.get(shared.routineSyncId);
             if (routineId != null)
             {
-                const completion = shared.completion;
-                await this.recordCompletionTx(sql, completion.date, scheduleId, routineId, completion.routineName, completion.status, completion.completedAt);
+                await this.recordCompletionTx(sql, shared.completion.copy({ id: 0, scheduleId, routineId }));
             }
         }
     }

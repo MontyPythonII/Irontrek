@@ -79,6 +79,48 @@ export function clock(seconds : number) : string
     return `${Math.trunc(safe / 60)}:${String(safe % 60).padStart(2, '0')}`;
 }
 
+// How long a workout or an exercise has run: m:ss, growing to h:mm:ss past the hour.
+export function elapsed(seconds : number) : string
+{
+    const safe = Math.max(Math.trunc(seconds), 0);
+    if (safe < 3600)
+    {
+        return clock(safe);
+    }
+    const minutes = Math.trunc((safe % 3600) / 60);
+    return `${Math.trunc(safe / 3600)}:${String(minutes).padStart(2, '0')}:${String(safe % 60).padStart(2, '0')}`;
+}
+
+// How an exercise went on the clock as short phrases, such as "took 6:12" and "avg rest 1:40". Empty when nothing was timed.
+export function timingParts(durationSeconds : number | null, averageRestSeconds : number | null) : string[]
+{
+    const parts : string[] = [];
+    if (durationSeconds != null)
+    {
+        parts.push(`took ${elapsed(durationSeconds)}`);
+    }
+    if (averageRestSeconds != null)
+    {
+        parts.push(`avg rest ${elapsed(averageRestSeconds)}`);
+    }
+    return parts;
+}
+
+// Joins phrases into one caption that starts with a capital, such as "Took 6:12 · avg rest 1:40". Null when there is nothing to say.
+export function captionLine(parts : readonly string[]) : string | null
+{
+    const line = parts.join(' · ');
+    return line.length === 0 ? null : line.charAt(0).toUpperCase() + line.slice(1);
+}
+
+// "6:02 PM", in the phone's own time zone.
+export function timeOfDay(epochMillis : number) : string
+{
+    const date = new Date(epochMillis);
+    const hours = date.getHours();
+    return `${hours % 12 === 0 ? 12 : hours % 12}:${String(date.getMinutes()).padStart(2, '0')} ${hours < 12 ? 'AM' : 'PM'}`;
+}
+
 // Rest durations read naturally: "Off", "45s", "1m", "1m 30s".
 export function restLabel(seconds : number) : string
 {

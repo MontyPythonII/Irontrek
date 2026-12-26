@@ -245,6 +245,12 @@ describe('ShareCodec sync and history', () =>
     });
     const finished = new WorkoutCompletion({ date: LocalDate.of(2026, 10, 5), scheduleId: 3, routineId: 7, routineName: 'Push', status: CompletionStatus.COMPLETED, completedAt: 1300 });
 
+    // A schedule code around a hand-made body, for fields this app's own encoder never writes into a code.
+    function scheduleCode(body : object) : string
+    {
+        return codeFor(JSON.stringify({ v: 2, type: 'schedule', schedule: body }));
+    }
+
     function historyOf(payload : SharePayload) : ShareCodec.SharedHistory | null
     {
         if (payload.kind !== 'schedule')
@@ -288,6 +294,40 @@ describe('ShareCodec sync and history', () =>
         expect(history.completions[0].routineSyncId).toBe('00000000000000b1');
         expect(history.completions[0].completion.status).toBe(CompletionStatus.COMPLETED);
         expect(history.completions[0].completion.completedAt).toBe(1300);
+    });
+
+    // Timing lengthens a code for something the recipient's charts do not use, so only backups write it. A code that does carry it is still read.
+    it('leaves workout times out of share codes and reads them from a code that carries them', () =>
+    {
+        const timedEntry = logged.copy({ startedAt: 1000, durationSeconds: 200, sets: [new ExerciseSet(8, 70, '', false, 1100), new ExerciseSet(6, 70, '', true)] });
+        const timedFinish = finished.copy({ startedAt: 900, durationSeconds: 400 });
+        const body = ShareCodec.scheduleToJson(linkedPlan, { progress: [timedEntry], completions: [timedFinish] }) as { progress : Record<string, unknown>[]; completions : Record<string, unknown>[] };
+        expect(JSON.stringify(body)).not.toMatch(/startedAt|durationSeconds/);
+        expect(JSON.stringify(body.progress[0].sets)).not.toContain('completedAt');
+        const plain = historyOf(ShareCodec.decode(ShareCodec.encodeSchedule(linkedPlan, { progress: [timedEntry], completions: [timedFinish] }))) as ShareCodec.SharedHistory;
+        expect([plain.progress[0].entry.startedAt, plain.progress[0].entry.durationSeconds, plain.progress[0].entry.sets[0].completedAt]).toEqual([null, null, null]);
+        expect([plain.completions[0].completion.startedAt, plain.completions[0].completion.durationSeconds]).toEqual([null, null]);
+
+        body.progress[0] = { ...body.progress[0], ...ShareCodec.progressBodyToJson(timedEntry, true) };
+        body.completions[0] = { ...body.completions[0], ...ShareCodec.timesToJson(timedFinish) };
+        const timed = historyOf(ShareCodec.decode(scheduleCode(body))) as ShareCodec.SharedHistory;
+        expect([timed.progress[0].entry.startedAt, timed.progress[0].entry.durationSeconds]).toEqual([1000, 200]);
+        expect(timed.progress[0].entry.sets.map((set) => set.completedAt)).toEqual([1100, null]);
+        expect([timed.completions[0].completion.startedAt, timed.completions[0].completion.durationSeconds]).toEqual([900, 400]);
+    });
+
+    it('writes times only when they are known and reads anything else as unrecorded', () =>
+    {
+        expect(ShareCodec.timesToJson({ startedAt: null, durationSeconds: null })).toEqual({});
+        expect(ShareCodec.timesToJson({ startedAt: 5, durationSeconds: 0 })).toEqual({ startedAt: 5, durationSeconds: 0 });
+        const untimed = ShareCodec.progressBodyToJson(logged, true) as { sets : object[] };
+        expect('startedAt' in untimed).toBe(false);
+        expect(untimed.sets).toEqual([{ value: 8, weight: 70, skipped: false }, { value: 6, weight: 70, skipped: true }]);
+        const unreadable = historyOf(ShareCodec.decode(scheduleCode({
+            ...ShareCodec.scheduleToJson(linkedPlan, { progress: [], completions: [finished] }),
+            completions: [{ routine: '00000000000000b1', routineName: 'Push', date: '2026-10-05', status: 'completed', completedAt: 1300, startedAt: null, durationSeconds: -4 }]
+        }))) as ShareCodec.SharedHistory;
+        expect([unreadable.completions[0].completion.startedAt, unreadable.completions[0].completion.durationSeconds]).toEqual([null, null]);
     });
 
     it('keeps a session logged outside any routine', () =>

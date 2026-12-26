@@ -219,6 +219,9 @@ function TodayRoutineCard({ entry, today, showDateLabel, showDescriptions, onSta
                 <StatColumn value={String(routine.exerciseCount)} caption="Exercises" valueColor={onHero} captionColor={caption} />
                 <StatColumn value={String(routine.totalSets)} caption="Total sets" valueColor={onHero} captionColor={caption} />
                 {routine.totalVolume > 0 ? <StatColumn value={Formatters.compactNumber(routine.totalVolume)} caption="Volume" valueColor={onHero} captionColor={caption} /> : null}
+                {reviewOnly && entry.durationSeconds != null
+                    ? <StatColumn value={Formatters.elapsed(entry.durationSeconds)} caption="Time" valueColor={onHero} captionColor={caption} />
+                    : null}
             </View>
             <View style={styles.heroTiles}>
                 {routine.slots.map((slot, index) => <HeroExerciseTile key={index} index={index + 1} slot={slot} />)}
@@ -350,7 +353,8 @@ const styles = StyleSheet.create({
     heroDate: { marginBottom: 6 },
     heroHeader: { flexDirection: 'row', alignItems: 'flex-start', gap: 12 },
     heroButton: { marginTop: 2 },
-    heroStats: { flexDirection: 'row', gap: 28, marginTop: 16 },
+    // Four figures (a finished workout adds its time) are wider than the card on a narrow phone, so the row is allowed to wrap.
+    heroStats: { flexDirection: 'row', flexWrap: 'wrap', columnGap: 28, rowGap: 12, marginTop: 16 },
     heroTiles: { marginTop: 16, gap: 6 },
     heroTile: { paddingHorizontal: 10, paddingVertical: 8, gap: 10 },
     heroTileIndex: { width: 28, height: 28, alignItems: 'center', justifyContent: 'center' },

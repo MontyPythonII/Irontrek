@@ -3,17 +3,29 @@ import { DistanceUnit, ExerciseMetric, WeightUnit } from './Units';
 
 /*
  * ExerciseSet
- * One set's target or performed data. `value` is interpreted through the parent exercise's metric. `note` is author guidance such as "warmup" and `skipped` marks a set the user chose not to perform.
+ * One set's target or performed data. `value` is interpreted through the parent exercise's metric. `note` is author guidance such as "warmup" and `skipped` marks a set the user chose not to perform. `completedAt` is when a performed set was marked done in a workout; planned sets, skipped sets and sets logged before workouts were timed have none.
  */
 export class ExerciseSet
 {
-    constructor(readonly value : number, readonly weight : number, readonly note : string = '', readonly skipped : boolean = false)
+    constructor(
+        readonly value : number,
+        readonly weight : number,
+        readonly note : string = '',
+        readonly skipped : boolean = false,
+        readonly completedAt : number | null = null
+    )
     {
     }
 
     copy(changes : Partial<ExerciseSetFields>) : ExerciseSet
     {
-        return new ExerciseSet(changes.value ?? this.value, changes.weight ?? this.weight, changes.note ?? this.note, changes.skipped ?? this.skipped);
+        return new ExerciseSet(
+            changes.value ?? this.value,
+            changes.weight ?? this.weight,
+            changes.note ?? this.note,
+            changes.skipped ?? this.skipped,
+            changes.completedAt !== undefined ? changes.completedAt : this.completedAt
+        );
     }
 }
 
@@ -23,6 +35,7 @@ export interface ExerciseSetFields
     weight : number;
     note : string;
     skipped : boolean;
+    completedAt : number | null;
 }
 
 /*

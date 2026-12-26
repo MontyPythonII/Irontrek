@@ -278,6 +278,34 @@ describe('WorkoutRepository tracking', () =>
         expect(detached[0].routineId).toBeNull();
     });
 
+    it('stores when a workout started and how long it ran, and leaves an untimed one blank', async () =>
+    {
+        const routine = await saveRoutine('Push', [await saveExercise('Bench')]);
+        env.clock.advance(3_000_000);
+        const finishedAt = env.clock.now();
+        await env.repository.recordCompletion(today, null, routine.id, 'Push', CompletionStatus.COMPLETED, { startedAt: finishedAt - 2_900_000, durationSeconds: 2650 });
+        await env.repository.recordCompletion(today, null, null, 'Ad hoc', CompletionStatus.PARTIAL);
+        const [timed, untimed] = await env.repository.getCompletionsForDate(today);
+        expect([timed.startedAt, timed.completedAt, timed.durationSeconds]).toEqual([finishedAt - 2_900_000, finishedAt, 2650]);
+        expect([untimed.startedAt, untimed.durationSeconds]).toEqual([null, null]);
+        // Finishing the same routine again that day replaces its outcome, times included.
+        await env.repository.recordCompletion(today, null, routine.id, 'Push', CompletionStatus.PARTIAL, { startedAt: finishedAt, durationSeconds: 12 });
+        const replaced = (await env.repository.getCompletionsForDate(today)).find((completion) => completion.routineId === routine.id);
+        expect([replaced?.startedAt, replaced?.durationSeconds]).toEqual([finishedAt, 12]);
+    });
+
+    it('stores the times of a logged exercise and of each of its sets', async () =>
+    {
+        const bench = await saveExercise('Bench');
+        const sets = [new ExerciseSet(8, 100, '', false, 40_000), new ExerciseSet(8, 100, '', false, 130_000), new ExerciseSet(8, 100, '', true)];
+        await env.repository.recordProgress(progress(bench.id, 150_000, sets).copy({ startedAt: 10_000, durationSeconds: 140 }));
+        await env.repository.recordProgress(progress(bench.id, 900_000, [new ExerciseSet(8, 100)], WeightUnit.LBS, today.plusDays(1)));
+        const [timed, untimed] = await firstValue(env.repository.observeProgressForExercise(bench.id));
+        expect([timed.startedAt, timed.completedAt, timed.durationSeconds]).toEqual([10_000, 150_000, 140]);
+        expect(timed.sets.map((set) => set.completedAt)).toEqual([40_000, 130_000, null]);
+        expect([untimed.startedAt, untimed.durationSeconds, untimed.sets[0].completedAt]).toEqual([null, null, null]);
+    });
+
     it('records progress and exposes summaries, sparklines, and dates', async () =>
     {
         const bench = await saveExercise('Bench');
@@ -572,6 +600,46 @@ describe('Backup and startup', () =>
         expect(restored.find((exercise) => exercise.name === 'Curl')?.repRange).toEqual(new RepRange(8, 12));
     });
 
+    it('carries workout, exercise and set times through a backup file', async () =>
+    {
+        const bench = await saveExercise('Bench');
+        const routine = await saveRoutine('Push', [bench]);
+        const sets = [new ExerciseSet(8, 100, '', false, 40_000), new ExerciseSet(8, 100, '', false, 130_000)];
+        await env.repository.recordProgress(progress(bench.id, 150_000, sets).copy({ routineId: routine.id, startedAt: 10_000, durationSeconds: 140 }));
+        await env.repository.recordCompletion(today, null, routine.id, 'Push', CompletionStatus.COMPLETED, { startedAt: 5000, durationSeconds: 150 });
+        const text = BackupCodec.encode({
+            exportedAt: 1,
+            exercises: await env.repository.getAllExercises(),
+            routines: await env.repository.getAllRoutines(),
+            schedules: [],
+            completions: await env.repository.getAllCompletions(),
+            progress: await env.repository.getAllProgress()
+        });
+        const data = BackupCodec.decode(text, today);
+        await env.repository.deleteEverything();
+        await env.repository.restoreEverything(data.exercises, data.routines, data.schedules, data.completions, data.progress);
+        const [completion] = await env.repository.getAllCompletions();
+        expect([completion.startedAt, completion.durationSeconds]).toEqual([5000, 150]);
+        const [entry] = await env.repository.getAllProgress();
+        expect([entry.startedAt, entry.durationSeconds]).toEqual([10_000, 140]);
+        expect(entry.sets.map((set) => set.completedAt)).toEqual([40_000, 130_000]);
+    });
+
+    it('reads a backup written before workouts were timed', () =>
+    {
+        const text = JSON.stringify({
+            app: 'irontrek',
+            type: 'backup',
+            version: 1,
+            exercises: [{ id: 1, name: 'Bench', sets: [{ value: 8, weight: 100 }] }],
+            completions: [{ date: '2026-10-04', routineName: 'Push', status: 'completed', completedAt: 77 }],
+            progress: [{ exerciseId: 1, date: '2026-10-04', completedAt: 66, sets: [{ value: 8, weight: 100 }] }]
+        });
+        const data = BackupCodec.decode(text, today);
+        expect([data.completions[0].completedAt, data.completions[0].startedAt, data.completions[0].durationSeconds]).toEqual([77, null, null]);
+        expect([data.progress[0].startedAt, data.progress[0].durationSeconds, data.progress[0].sets[0].completedAt]).toEqual([null, null, null]);
+    });
+
     it('rejects files that are not backups', () =>
     {
         expect(() => BackupCodec.decode('nope')).toThrow('This file is not an IronTrek backup.');
@@ -603,10 +671,10 @@ describe('Backup and startup', () =>
 
 describe('Schema migration', () =>
 {
-    // Schema version 1 as Room created it: today's tables without the columns later migrations added.
+    // Schema version 1 as Room created it: today's tables without the columns later migrations added. Every added column is nullable, which is what tells the set-level completedAt apart from the NOT NULL ones version 1 already had.
     function versionOneStatement(statement : string) : string
     {
-        return statement.replace(/, `(repRangeMin|repRangeMax|syncId|syncBase)` [A-Z]+/g, '');
+        return statement.replace(/, `(repRangeMin|repRangeMax|syncId|syncBase|startedAt|durationSeconds|completedAt)` [A-Z]+\b(?! NOT NULL)/g, '');
     }
 
     async function createVersionOneDatabase(executor : NodeSqlExecutor) : Promise<void>
@@ -666,6 +734,33 @@ describe('Schema migration', () =>
             expect(ids).toHaveLength(4);
             ids.forEach((id) => expect(id).toMatch(/^[0-9a-f]{16}$/));
             expect(new Set(ids).size).toBe(4);
+        }
+        finally
+        {
+            executor.close();
+        }
+    });
+
+    it('keeps history logged before workouts were timed and can time new workouts after upgrading', async () =>
+    {
+        const executor = new NodeSqlExecutor();
+        try
+        {
+            await createVersionOneDatabase(executor);
+            await executor.run('INSERT INTO workout_completions (dateKey, scheduleId, routineId, routineName, status, completedAt) VALUES (?, NULL, 1, ?, ?, ?)', ['2026-10-03', 'Legs', 'completed', 500]);
+            await executor.run('INSERT INTO exercise_progress (exerciseId, routineId, scheduleId, dateKey, completedAt, metric, weightUnit, distanceUnit) VALUES (1, 1, NULL, ?, ?, ?, ?, ?)', ['2026-10-03', 400, 'reps', 'lbs', 'm']);
+            await executor.run('INSERT INTO progress_sets (progressId, setNumber, value, weight, skipped) VALUES (1, 0, 5, 225, 0)');
+            const repository = new WorkoutRepository(await AppDatabase.open(executor));
+            const [oldCompletion] = await repository.getAllCompletions();
+            expect([oldCompletion.completedAt, oldCompletion.startedAt, oldCompletion.durationSeconds]).toEqual([500, null, null]);
+            const [oldEntry] = await repository.getAllProgress();
+            expect([oldEntry.startedAt, oldEntry.durationSeconds, oldEntry.sets[0].completedAt]).toEqual([null, null, null]);
+
+            await repository.recordCompletion(today, null, 1, 'Legs', CompletionStatus.COMPLETED, { startedAt: 1000, durationSeconds: 90 });
+            await repository.recordProgress(progress(1, 3000, [new ExerciseSet(5, 225, '', false, 2000)]).copy({ startedAt: 1500, durationSeconds: 60 }));
+            expect((await repository.getCompletionsForDate(today)).map((completion) => completion.durationSeconds)).toEqual([90]);
+            const newEntry = (await repository.getProgressForDate(today))[0];
+            expect([newEntry.startedAt, newEntry.durationSeconds, newEntry.sets[0].completedAt]).toEqual([1500, 60, 2000]);
         }
         finally
         {

@@ -1,14 +1,15 @@
 import { DayState } from '../../domain/logic/DayStatus';
+import { Stopwatch } from '../../domain/logic/WorkoutTiming';
 import { Exercise, ExerciseSet, RepRange } from '../../domain/model/Exercise';
 import { LocalDate } from '../../domain/model/LocalDate';
 import { Routine, RoutineSlot } from '../../domain/model/Routine';
-import { ProgressEntry } from '../../domain/model/Tracking';
+import { ProgressEntry, WorkoutCompletion } from '../../domain/model/Tracking';
 import { CompletionStatus, DistanceUnit, ExerciseMetric, WeightUnit } from '../../domain/model/Units';
-import { buildDayRows, sectionDayState } from '../progress/DayDetailScreen';
+import { buildDayRows, loggedTimingLabel, sectionDayState, workoutTimesLabel } from '../progress/DayDetailScreen';
 import { summaryFigures, totalTitle } from '../progress/ExerciseProgressScreen';
 import { DayDetailUiState, RoutineSection } from '../progress/ProgressViewModels';
-import { performedLabel, repRangeHint, timedDisplay, weightHelper } from '../workout/ActiveWorkoutScreen';
-import { ExerciseState, SetState } from '../workout/WorkoutModels';
+import { exerciseTimingLabel, performedLabel, repRangeHint, timeCheckDescription, timedDisplay, weightHelper } from '../workout/ActiveWorkoutScreen';
+import { ExerciseState, SetState, SlotState, WorkoutUiState } from '../workout/WorkoutModels';
 
 const today : LocalDate = LocalDate.of(2026, 10, 5);
 
@@ -70,6 +71,35 @@ describe('Active workout display helpers', () =>
         const paused = idle.copy({ remainingSeconds: 20 });
         expect(timedDisplay(paused, 45, 0)).toMatchObject({ value: '0:20', caption: 'Paused · target 45s', buttonLabel: 'Resume' });
     });
+
+    it('shows the time a timed set really went, not the target it aimed for', () =>
+    {
+        const held = exerciseState(plank);
+        const logged = (held.sets[0] as SetState).copy({ completed: true, actualSeconds: 38 });
+        expect(performedLabel(held, logged)).toBe('38s');
+    });
+
+    it('says how a finished exercise went on the clock, and nothing when it was not timed', () =>
+    {
+        const done = exerciseState(curl).copy({
+            status: 'COMPLETED',
+            startedAt: 1000,
+            clock: new Stopwatch(372_900, null),
+            performed: [new ExerciseSet(10, 30, '', false, 60_000), new ExerciseSet(10, 30, '', false, 160_000), new ExerciseSet(8, 30, '', true)]
+        });
+        expect(exerciseTimingLabel(done)).toBe('Took 6:12 · avg rest 1:40');
+        expect(exerciseTimingLabel(done.copy({ performed: [new ExerciseSet(10, 30, '', false, 60_000)] }))).toBe('Took 6:12');
+        // Resumed from a session saved before workouts were timed: no start, so no duration to show.
+        expect(exerciseTimingLabel(exerciseState(curl).copy({ status: 'COMPLETED', performed: [new ExerciseSet(10, 30)] }))).toBeNull();
+    });
+
+    it('names the set a timed-set question is about', () =>
+    {
+        const state = new WorkoutUiState({ slots: [new SlotState([plank], 0, new Map([[0, exerciseState(plank)]]))] });
+        expect(timeCheckDescription(state, { slotIndex: 0, setIndex: 1, suggestedSeconds: 45, askedAt: 0 }))
+            .toBe('Plank, set 2. Enter the time you actually did and that is what gets logged.');
+        expect(timeCheckDescription(state, { slotIndex: 4, setIndex: 0, suggestedSeconds: 45, askedAt: 0 })).toMatch(/^Set 1\. /);
+    });
 });
 
 describe('Day detail helpers', () =>
@@ -89,7 +119,7 @@ describe('Day detail helpers', () =>
 
     it('flattens sections into headers, labels and cards', () =>
     {
-        const section : RoutineSection = { routine: legs, status: null, logged: [logged], notDone: [lunge], adHoc: false };
+        const section : RoutineSection = { routine: legs, status: null, completion: null, logged: [logged], notDone: [lunge], adHoc: false };
         const rows = buildDayRows({ ...state(today, [section]), orphans: [logged] });
         expect(rows.map((row) => row.kind === 'label' ? `label:${row.text}` : row.kind)).toEqual([
             'header', 'label:Logged', 'logged', 'label:Not done yet', 'notDone', 'label:Also logged', 'logged'
@@ -100,12 +130,47 @@ describe('Day detail helpers', () =>
 
     it('derives a status for routines without a completion', () =>
     {
-        const open : RoutineSection = { routine: legs, status: null, logged: [], notDone: [], adHoc: false };
+        const open : RoutineSection = { routine: legs, status: null, completion: null, logged: [], notDone: [], adHoc: false };
         expect(sectionDayState(open, state(today.plusDays(1), [open]))).toBe(DayState.UPCOMING);
         expect(sectionDayState(open, state(today.minusDays(1), [open]))).toBe(DayState.SKIPPED);
         expect(sectionDayState(open, state(today.minusDays(1), [open], false))).toBe(DayState.NOT_DONE);
         expect(sectionDayState(open, state(today, [open]))).toBe(DayState.NOT_DONE);
         expect(sectionDayState({ ...open, status: CompletionStatus.PARTIAL }, state(today, [open]))).toBe(DayState.PARTIAL);
+    });
+
+    it('says when a workout ran, and names time spent away only when it adds up', () =>
+    {
+        const startedAt = new Date(2026, 9, 5, 18, 2, 0).getTime();
+        const finished = (durationSeconds : number | null, spanSeconds : number = 2880) : WorkoutCompletion => new WorkoutCompletion({
+            date: today,
+            scheduleId: null,
+            routineId: 10,
+            routineName: 'Legs',
+            status: CompletionStatus.COMPLETED,
+            completedAt: startedAt + spanSeconds * 1000,
+            startedAt: durationSeconds == null ? null : startedAt,
+            durationSeconds
+        });
+        expect(workoutTimesLabel(finished(2880))).toBe('6:02 PM – 6:50 PM · 48:00');
+        expect(workoutTimesLabel(finished(2650))).toBe('6:02 PM – 6:50 PM · 44:10 · paused 3:50');
+        // Under a minute apart is rounding and the moment it took to press Finish, not a pause.
+        expect(workoutTimesLabel(finished(2830))).toBe('6:02 PM – 6:50 PM · 47:10');
+        expect(workoutTimesLabel(finished(4000, 4000))).toBe('6:02 PM – 7:08 PM · 1:06:40');
+        expect(workoutTimesLabel(finished(null))).toBeNull();
+        expect(workoutTimesLabel(null)).toBeNull();
+    });
+
+    it('says when a logged exercise was started, how long it took and its average rest', () =>
+    {
+        const startedAt = new Date(2026, 9, 5, 18, 5, 0).getTime();
+        const timed = logged.entry.copy({
+            startedAt,
+            durationSeconds: 372,
+            sets: [new ExerciseSet(5, 100, '', false, startedAt + 60_000), new ExerciseSet(5, 100, '', false, startedAt + 160_000)]
+        });
+        expect(loggedTimingLabel(timed)).toBe('6:05 PM · took 6:12 · avg rest 1:40');
+        expect(loggedTimingLabel(timed.copy({ startedAt: null, durationSeconds: null }))).toBe('Avg rest 1:40');
+        expect(loggedTimingLabel(logged.entry)).toBeNull();
     });
 });
 

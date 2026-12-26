@@ -4,8 +4,10 @@ import { FlatList, StyleSheet, View } from 'react-native';
 import { Button, Divider, Icon, Text } from 'react-native-paper';
 import { DayState } from '../../domain/logic/DayStatus';
 import * as Formatters from '../../domain/logic/Formatters';
+import * as WorkoutTiming from '../../domain/logic/WorkoutTiming';
 import { Exercise } from '../../domain/model/Exercise';
 import { LocalDate } from '../../domain/model/LocalDate';
+import { ProgressEntry, WorkoutCompletion } from '../../domain/model/Tracking';
 import { useAppContainer, useObservable, useViewModel } from '../common/AppContext';
 import { reportFailure } from '../common/Reporting';
 import { AppCard, EmptyState, LoadingBox, SectionLabel, StatusBadge, toDayState } from '../components/Common';
@@ -75,9 +77,31 @@ export function sectionDayState(section : RoutineSection, state : DayDetailUiSta
     return DayState.NOT_DONE;
 }
 
+const SECONDS_PER_MINUTE : number = 60;
+
+// When a routine's workout ran, for its header: "6:02 PM – 6:50 PM · 44:10 · paused 3:50". The running time is the workout's own clock, which stops while the workout is closed, so time spent away is named when it adds up to a minute or more. Null for a workout that was not timed.
+export function workoutTimesLabel(completion : WorkoutCompletion | null) : string | null
+{
+    if (completion?.startedAt == null || completion.durationSeconds == null)
+    {
+        return null;
+    }
+    const span = `${Formatters.timeOfDay(completion.startedAt)} – ${Formatters.timeOfDay(completion.completedAt)}`;
+    const pausedSeconds = Math.round((completion.completedAt - completion.startedAt) / 1000) - completion.durationSeconds;
+    const paused = pausedSeconds >= SECONDS_PER_MINUTE ? [`paused ${Formatters.elapsed(pausedSeconds)}`] : [];
+    return [span, Formatters.elapsed(completion.durationSeconds), ...paused].join(' · ');
+}
+
+// How a logged exercise went on the clock: when it was started, how long it took, and the average rest between its sets. Null for a session logged before workouts were timed.
+export function loggedTimingLabel(entry : ProgressEntry) : string | null
+{
+    const started = entry.startedAt == null ? [] : [Formatters.timeOfDay(entry.startedAt)];
+    return Formatters.captionLine([...started, ...Formatters.timingParts(entry.durationSeconds, WorkoutTiming.averageRest(entry.metric, entry.sets))]);
+}
+
 /*
  * DayDetailScreen
- * One day's results: each scheduled routine with its outcome, the exercises logged under it with per-set values, exercises not done, and any logged work outside the plan.
+ * One day's results: each scheduled routine with its outcome and when its workout ran, the exercises logged under it with per-set values and the rest taken between sets, exercises not done, and any logged work outside the plan.
  */
 export function DayDetailScreen() : React.JSX.Element
 {
@@ -169,12 +193,19 @@ function RoutineHeader({ section, state, onStart } : { section : RoutineSection;
     const theme = useAppTheme();
     const dayState = sectionDayState(section, state);
     const canStart = state.date.equals(state.today) && section.status == null && !section.adHoc;
+    const times = workoutTimesLabel(section.completion);
     return (
         <View testID={`routineSection-${section.routine.name}`}>
             <Text variant="headlineSmall">{section.routine.name}</Text>
             {section.routine.description.trim().length > 0
                 ? <Text variant="bodyMedium" style={{ color: theme.colors.onSurfaceVariant }}>{section.routine.description}</Text>
                 : null}
+            {times != null ? (
+                <View style={styles.timesRow}>
+                    <Icon source={AppIcons.schedule} size={16} color={theme.colors.onSurfaceVariant} />
+                    <Text variant="bodyMedium" style={[styles.timesText, { color: theme.colors.onSurfaceVariant }]} testID={`routineTimes-${section.routine.name}`}>{times}</Text>
+                </View>
+            ) : null}
             <View style={styles.headerRow}>
                 <StatusBadge state={dayState} label={section.adHoc && section.status == null ? 'In progress' : dayState.label} />
                 {section.adHoc
@@ -195,6 +226,8 @@ function LoggedExerciseCard({ logged, onDelete } : { logged : LoggedExercise; on
     const entry = logged.entry;
     const performed = entry.performedSets.length;
     const setsText = performed === entry.sets.length ? `${entry.sets.length} sets` : `${performed}/${entry.sets.length} sets`;
+    const timing = loggedTimingLabel(entry);
+    const rests = WorkoutTiming.restsBefore(entry.metric, entry.sets);
     return (
         <AppCard borderColor={withAlpha(theme.colors.primary, 0.3)} testID={`loggedEntry-${logged.exerciseName}`}>
             <View style={[styles.cardTitleRow, styles.loggedTitle]}>
@@ -209,6 +242,9 @@ function LoggedExerciseCard({ logged, onDelete } : { logged : LoggedExercise; on
                     actions={[{ label: 'Delete entry', icon: AppIcons.delete, onPress: onDelete, destructive: true, testID: 'menuDeleteEntry' }]}
                 />
             </View>
+            {timing != null
+                ? <Text variant="bodySmall" style={[styles.timing, { color: theme.colors.onSurfaceVariant }]} testID={`loggedTiming-${logged.exerciseName}`}>{timing}</Text>
+                : null}
             {entry.sets.map((set, index) => (
                 <View key={index} style={styles.setRow}>
                     <Text variant="labelLarge" style={[styles.setLabel, { color: theme.colors.onSurfaceVariant }]}>{`Set ${index + 1}`}</Text>
@@ -223,6 +259,11 @@ function LoggedExerciseCard({ logged, onDelete } : { logged : LoggedExercise; on
                             {set.weight > 0 ? <Text variant="bodyLarge" style={styles.weightText}>{`× ${Formatters.weight(set.weight, entry.weightUnit)}`}</Text> : null}
                         </>
                     )}
+                    {rests[index] != null ? (
+                        <Text variant="labelMedium" style={[styles.restText, { color: theme.colors.onSurfaceVariant }]}>
+                            {`rest ${Formatters.elapsed(rests[index] as number)}`}
+                        </Text>
+                    ) : null}
                 </View>
             ))}
         </AppCard>
@@ -249,6 +290,10 @@ const styles = StyleSheet.create({
     list: { paddingHorizontal: 16, paddingTop: 4, paddingBottom: 32, gap: 10 },
     divider: { marginVertical: 12 },
     headerRow: { flexDirection: 'row', alignItems: 'center', marginTop: 8, minHeight: 40 },
+    timesRow: { flexDirection: 'row', alignItems: 'center', marginTop: 4 },
+    timesText: { marginLeft: 6, flexShrink: 1 },
+    timing: { marginTop: -4, marginBottom: 6 },
+    restText: { flex: 1, textAlign: 'right' },
     offPlan: { marginLeft: 8 },
     flex: { flex: 1 },
     cardTitleRow: { flexDirection: 'row', alignItems: 'center', gap: 10 },

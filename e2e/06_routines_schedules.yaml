@@ -43,6 +43,21 @@ name: Routine and schedule editors
     id: "pick-Leg Curl"
 - tapOn:
     id: "pickerConfirm"
+# An exercise that already has its own place in the routine can be picked as an alternative too: it moves into the slot.
+- tapOn:
+    id: "addAlternative-1"
+- tapOn:
+    id: "pickerSearch"
+- inputText: "lateral"
+- assertVisible: "In this routine · moves here"
+- tapOn:
+    id: "pick-Lateral Raises"
+- tapOn:
+    id: "pickerConfirm"
+- assertVisible:
+    id: "choice-Lateral Raises"
+- assertNotVisible:
+    id: "slot-2"
 - tapOn:
     id: "saveAction"
 - scrollUntilVisible:

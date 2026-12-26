@@ -1,0 +1,176 @@
+# Switches a slot to its alternative from the workout's menu and logs it, checks that the routine then opens on the one done last, and answers the timed-set question (by hand, with "Not done", and after a countdown).
+appId: io.github.montypythonii.irontrek.rn
+name: Alternatives and timed sets
+---
+- runFlow: subflows/launch_fresh.yaml
+- runFlow: subflows/load_sample.yaml
+- tapOn:
+    id: "tab-Routines"
+
+# Pull Day's second slot is Pull-ups or Lat Pulldown. Pull-ups is its default.
+- scrollUntilVisible:
+    element:
+      id: "startRoutine-Pull Day"
+    direction: DOWN
+- tapOn:
+    id: "startRoutine-Pull Day"
+- assertVisible:
+    id: "workoutElapsed"
+- scrollUntilVisible:
+    element:
+      id: "slot2-switch"
+    direction: DOWN
+- assertVisible: "or Lat Pulldown"
+- tapOn:
+    id: "slot2-switch"
+- tapOn:
+    id: "slot2-option-Lat Pulldown"
+- assertVisible: "or Pull-ups"
+- tapOn:
+    id: "slot2-start"
+- scrollUntilVisible:
+    element:
+      id: "s2set1-done"
+    direction: DOWN
+- tapOn:
+    id: "s2set1-done"
+# The sets belong to Lat Pulldown now, so the switch is gone.
+- assertNotVisible:
+    id: "slot2-switch"
+- scrollUntilVisible:
+    element:
+      id: "s2set2-skip"
+    direction: DOWN
+- tapOn:
+    id: "s2set2-skip"
+- scrollUntilVisible:
+    element:
+      id: "s2set3-skip"
+    direction: DOWN
+- tapOn:
+    id: "s2set3-skip"
+- scrollUntilVisible:
+    element:
+      id: "s2set4-skip"
+    direction: DOWN
+- tapOn:
+    id: "s2set4-skip"
+- scrollUntilVisible:
+    element:
+      id: "slot2-complete"
+    direction: DOWN
+- tapOn:
+    id: "slot2-complete"
+- assertVisible:
+    id: "slot2-done"
+- tapOn:
+    id: "finishWorkout"
+- assertVisible: "Finish early?"
+- tapOn:
+    id: "confirmButton"
+
+# The one done last time is now the slot's main exercise.
+- scrollUntilVisible:
+    element:
+      id: "startRoutine-Pull Day"
+    direction: DOWN
+- tapOn:
+    id: "startRoutine-Pull Day"
+- scrollUntilVisible:
+    element:
+      id: "slot2-switch"
+    direction: DOWN
+- assertVisible: "or Pull-ups"
+- back
+
+# Core & Mobility starts with Plank, three timed sets of 45 seconds.
+- scrollUntilVisible:
+    element:
+      id: "startRoutine-Core & Mobility"
+    direction: DOWN
+- tapOn:
+    id: "startRoutine-Core & Mobility"
+- tapOn:
+    id: "slot1-start"
+- tapOn:
+    id: "s1set1-done"
+- assertVisible: "How long did you go?"
+- tapOn:
+    id: "durationSeconds"
+- eraseText: 2
+- inputText: "38"
+- tapOn:
+    id: "durationSave"
+- assertVisible: "38s"
+- tapOn:
+    id: "skipRest"
+
+# "Not done" leaves the set open.
+- tapOn:
+    id: "s1set2-done"
+- assertVisible: "How long did you go?"
+- tapOn:
+    id: "durationCancel"
+- assertVisible:
+    id: "s1set2-done"
+
+# A countdown that runs out logs the set and asks what was really done. The target is shortened so the flow does not wait 45 seconds.
+- tapOn:
+    id: "s1set2-clock"
+- tapOn:
+    id: "durationSeconds"
+- eraseText: 2
+- inputText: "5"
+- tapOn:
+    id: "durationSave"
+- tapOn:
+    id: "s1set2-timer"
+- extendedWaitUntil:
+    visible: "How long did you go?"
+    timeout: 30000
+- tapOn:
+    id: "durationSave"
+- assertVisible: "5s"
+- assertVisible:
+    id: "restChip"
+- tapOn:
+    id: "skipRest"
+
+- scrollUntilVisible:
+    element:
+      id: "s1set3-skip"
+    direction: DOWN
+- tapOn:
+    id: "s1set3-skip"
+- scrollUntilVisible:
+    element:
+      id: "slot1-complete"
+    direction: DOWN
+- tapOn:
+    id: "slot1-complete"
+- scrollUntilVisible:
+    element:
+      id: "slot1-timing"
+    direction: UP
+- tapOn:
+    id: "finishWorkout"
+- assertVisible: "Finish early?"
+- tapOn:
+    id: "confirmButton"
+
+# The day log shows when the workout ran and how the exercise went on the clock. The day's planned routine comes first in the log, so these can start below the fold.
+- tapOn:
+    id: "tab-Home"
+- tapOn:
+    id: "todayLogButton"
+- scrollUntilVisible:
+    element:
+      id: "routineTimes-Core & Mobility"
+    direction: DOWN
+- scrollUntilVisible:
+    element:
+      id: "loggedTiming-Plank"
+    direction: DOWN
+- scrollUntilVisible:
+    element: "38s"
+    direction: DOWN

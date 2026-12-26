@@ -11,7 +11,7 @@ import { ExerciseEditorViewModel } from '../exercises/ExerciseEditorViewModel';
 import { ExerciseListViewModel, filterExercises } from '../exercises/ExerciseListViewModel';
 import { HomeUiState, HomeViewModel } from '../home/HomeViewModel';
 import { buildDayDetail, buildExerciseProgress, buildProgressCards, DayDetailViewModel, ExerciseProgressViewModel, groupByDate, ProgressGridViewModel } from '../progress/ProgressViewModels';
-import { RoutineEditorViewModel } from '../routines/RoutineEditorViewModel';
+import { alternativeTargets, RoutineEditorViewModel } from '../routines/RoutineEditorViewModel';
 import { ImportViewModel } from '../schedules/ImportViewModel';
 import { ScheduleEditorViewModel } from '../schedules/ScheduleEditorViewModel';
 import { ScheduleListViewModel } from '../schedules/ScheduleListViewModel';
@@ -257,6 +257,57 @@ describe('RoutineEditorViewModel', () =>
         expect(routine.name).toBe('Push');
         expect(routine.slots.map((slot) => slot.options.map((option) => option.name))).toEqual([['Press'], ['Bench', 'Dips']]);
         expect(routine.slots[1]?.preferredIndex).toBe(1);
+    });
+
+    // Two exercises added one after the other become alternatives by picking one for the other's slot: it moves there instead of being refused as already used.
+    it('moves an exercise that is already in the routine into a slot as its alternative', async () =>
+    {
+        const dumbbell = await saveExercise('Dumbbell calf raise');
+        const machine = await saveExercise('Machine calf raise');
+        const squat = await saveExercise('Squat');
+        const viewModel = new RoutineEditorViewModel(env.repository);
+        await until(() => viewModel.current, (value) => !value.loading && value.availableExercises.length === 3);
+        viewModel.addSlots([squat.id, dumbbell.id, machine.id]);
+        expect(alternativeTargets(viewModel.current, 1)).toEqual({ inSlot: new Set([dumbbell.id]), elsewhere: new Set([squat.id, machine.id]) });
+
+        viewModel.addOption(1, machine.id);
+        expect(viewModel.current.slots.map((slot) => slot.options.map((option) => option.name))).toEqual([['Squat'], ['Dumbbell calf raise', 'Machine calf raise']]);
+        // Picking one of the slot's own choices again changes nothing.
+        viewModel.addOption(1, machine.id);
+        expect(viewModel.current.slots[1]?.options).toHaveLength(2);
+
+        // Taking the default out of a slot with several choices leaves that slot on its first remaining one, and the slot before the target going away does not misplace the move.
+        viewModel.setPreferred(1, 1);
+        viewModel.addOption(0, machine.id);
+        expect(viewModel.current.slots.map((slot) => [slot.options.map((option) => option.name), slot.preferredIndex])).toEqual([
+            [['Squat', 'Machine calf raise'], 0],
+            [['Dumbbell calf raise'], 0]
+        ]);
+        viewModel.addOption(1, squat.id);
+        viewModel.addOption(1, machine.id);
+        expect(viewModel.current.slots.map((slot) => slot.options.map((option) => option.name))).toEqual([['Dumbbell calf raise', 'Squat', 'Machine calf raise']]);
+    });
+
+    it('removes a choice, keeping the default on the same exercise, and drops a slot with nothing left', async () =>
+    {
+        const bench = await saveExercise('Bench');
+        const press = await saveExercise('Press');
+        const dips = await saveExercise('Dips');
+        const viewModel = new RoutineEditorViewModel(env.repository);
+        await until(() => viewModel.current, (value) => !value.loading && value.availableExercises.length === 3);
+        viewModel.addSlots([bench.id]);
+        viewModel.addOption(0, press.id);
+        viewModel.addOption(0, dips.id);
+        viewModel.setPreferred(0, 2);
+        viewModel.removeOption(0, 0);
+        expect(viewModel.current.slots[0]).toMatchObject({ preferredIndex: 1 });
+        expect(viewModel.current.slots[0]?.options.map((option) => option.name)).toEqual(['Press', 'Dips']);
+        viewModel.removeOption(0, 1);
+        expect(viewModel.current.slots[0]?.preferredIndex).toBe(0);
+        viewModel.removeOption(0, 5);
+        expect(viewModel.current.slots[0]?.options.map((option) => option.name)).toEqual(['Press']);
+        viewModel.removeOption(0, 0);
+        expect(viewModel.current.slots).toEqual([]);
     });
 });
 

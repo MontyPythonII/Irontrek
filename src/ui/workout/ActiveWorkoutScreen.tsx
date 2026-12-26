@@ -2,7 +2,7 @@ import { RouteProp, useRoute } from '@react-navigation/native';
 import { activateKeepAwakeAsync, deactivateKeepAwake } from 'expo-keep-awake';
 import React, { memo, useCallback, useEffect, useRef, useState } from 'react';
 import { Animated, PermissionsAndroid, Platform, Pressable, ScrollView, StyleSheet, View } from 'react-native';
-import { Button, Chip, Icon, IconButton, ProgressBar, Text, TouchableRipple } from 'react-native-paper';
+import { Button, Chip, Icon, IconButton, Menu, ProgressBar, Text, TouchableRipple } from 'react-native-paper';
 import * as Formatters from '../../domain/logic/Formatters';
 import * as WorkoutTiming from '../../domain/logic/WorkoutTiming';
 import { ExerciseMetric } from '../../domain/model/Units';
@@ -157,7 +157,7 @@ function useKeepScreenOn(enabled : boolean) : void
 
 /*
  * ActiveWorkoutScreen
- * The live workout. Each slot is a card that moves from pending to active to done. Slots with choices show their options as chips before any set is logged. Active cards list every set with inputs pre-filled from the exercise defaults, a per-set done and skip action, timed-set countdowns, and a rest timer chip.
+ * The live workout. The top bar shows how long it has been going. Each slot is a card that moves from pending to active to done. A slot with alternatives shows the exercise chosen for it and a menu to switch to another until a set is logged. Active cards list every set with inputs pre-filled from the exercise defaults, a per-set done and skip action, timed-set countdowns, and a rest timer chip. A timed set asks how long it really went before it is logged.
  */
 export function ActiveWorkoutScreen() : React.JSX.Element
 {
@@ -389,34 +389,59 @@ const SlotCard = memo(function SlotCard(props : SlotCardProps) : React.JSX.Eleme
     }
 });
 
-function OptionChips({ slotIndex, slot, controller } : { slotIndex : number; slot : SlotState; controller : ActiveWorkoutController }) : React.JSX.Element | null
+// What the switch control says next to its button: the other exercises the slot could be, so the choice is visible without opening the menu.
+export function alternativesLabel(slot : SlotState) : string
+{
+    const others = slot.options.filter((_, index) => index !== slot.selectedIndex).map((option) => option.name);
+    return others.length === 1 ? `or ${others[0]}` : `or one of ${others.length} others`;
+}
+
+// A slot with alternatives shows the exercise chosen for it as the card's title (the one trained last time, unless another is picked) and offers the rest in this menu. It goes away once a set has been logged, because the sets belong to the exercise they were done on.
+function SwitchMenu({ slotIndex, slot, controller } : { slotIndex : number; slot : SlotState; controller : ActiveWorkoutController }) : React.JSX.Element | null
 {
     const theme = useAppTheme();
-    if (!slot.hasAlternatives)
+    const [open, setOpen] = useState<boolean>(false);
+    if (!slot.hasAlternatives || !slot.canSwitch)
     {
         return null;
     }
+    const tag = `slot${slotIndex + 1}`;
     return (
-        <View style={styles.optionBlock}>
-            <View style={styles.inlineRow}>
-                <Icon source={AppIcons.swap} size={16} color={theme.colors.primary} />
-                <Text variant="labelMedium" style={[styles.choiceLabel, { color: theme.colors.primary }]}>Your choice</Text>
-            </View>
-            <ChipRow style={styles.chipsTop}>
-                {slot.options.map((option, index) => (
+        <View style={styles.switchRow}>
+            <Menu
+                visible={open}
+                onDismiss={() => setOpen(false)}
+                anchorPosition="bottom"
+                contentStyle={{ backgroundColor: theme.colors.surfaceContainer }}
+                anchor={(
                     <Chip
-                        key={`${option.id}-${index}`}
                         mode="outlined"
-                        selected={index === slot.selectedIndex}
-                        showSelectedCheck={false}
-                        disabled={!(slot.canSwitch || index === slot.selectedIndex)}
-                        onPress={() => controller.selectOption(slotIndex, index)}
-                        testID={`slot${slotIndex + 1}-option-${option.name}`}
+                        icon={AppIcons.swap}
+                        onPress={() => setOpen(true)}
+                        accessibilityLabel={`Switch exercise, ${slot.active.exercise.name} selected`}
+                        testID={`${tag}-switch`}
                     >
-                        {option.name}
+                        Switch exercise
                     </Chip>
+                )}
+            >
+                {slot.options.map((option, index) => (
+                    <Menu.Item
+                        key={`${option.id}-${index}`}
+                        title={option.name}
+                        trailingIcon={index === slot.selectedIndex ? AppIcons.check : undefined}
+                        onPress={() =>
+                        {
+                            setOpen(false);
+                            controller.selectOption(slotIndex, index);
+                        }}
+                        testID={`${tag}-option-${option.name}`}
+                    />
                 ))}
-            </ChipRow>
+            </Menu>
+            <Text variant="bodySmall" numberOfLines={1} style={[styles.switchHint, { color: theme.colors.onSurfaceVariant }]} testID={`${tag}-alternatives`}>
+                {alternativesLabel(slot)}
+            </Text>
         </View>
     );
 }
@@ -446,7 +471,7 @@ function PendingCard({ slotIndex, slot, showDescriptions, controller } : SlotCar
                     <Description text={exercise.description} show={showDescriptions} />
                 </View>
             </View>
-            <OptionChips slotIndex={slotIndex} slot={slot} controller={controller} />
+            <SwitchMenu slotIndex={slotIndex} slot={slot} controller={controller} />
             <View style={styles.actionRow}>
                 <Button mode="contained" icon={AppIcons.play} onPress={() => controller.beginExercise(slotIndex)} style={styles.flex} testID={`${tag}-start`}>Start</Button>
                 <Button mode="outlined" onPress={() => controller.skipExercise(slotIndex)} testID={`${tag}-skip`}>Skip</Button>
@@ -473,7 +498,7 @@ function ActiveCard({ slotIndex, slot, showDescriptions, controller, onEditRest,
                     {entry.restSeconds > 0 ? `Rest ${Formatters.restLabel(entry.restSeconds)}` : 'Set rest'}
                 </Chip>
             </View>
-            {slot.hasAlternatives && slot.canSwitch ? <OptionChips slotIndex={slotIndex} slot={slot} controller={controller} /> : null}
+            <SwitchMenu slotIndex={slotIndex} slot={slot} controller={controller} />
             <ChipRow style={styles.unitChips}>
                 <Chip mode="outlined" icon={AppIcons.swap} onPress={() => controller.toggleWeightUnit(slotIndex)} testID={`${tag}-unit`}>
                     {`Switch to ${entry.weightUnit.other().label}`}
@@ -799,9 +824,8 @@ const styles = StyleSheet.create({
     titleBlock: { marginLeft: 12 },
     elapsed: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 10, paddingVertical: 6, marginRight: 12 },
     elapsedText: { marginLeft: 6, fontVariant: ['tabular-nums'] },
-    optionBlock: { marginTop: 10 },
-    choiceLabel: { marginLeft: 4 },
-    chipsTop: { marginTop: 4 },
+    switchRow: { flexDirection: 'row', alignItems: 'center', marginTop: 10 },
+    switchHint: { marginLeft: 10, flexShrink: 1 },
     actionRow: { flexDirection: 'row', gap: 8, marginTop: 10 },
     unitChips: { marginTop: 8 },
     sets: { marginTop: 8, gap: 8 },

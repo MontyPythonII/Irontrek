@@ -62,9 +62,41 @@ function clamp(value : number, low : number, high : number) : number
     return Math.min(high, Math.max(low, value));
 }
 
+// A slot after one of its options is taken out. The default stays on the same exercise, or falls back to the first one when the default itself was removed. Null when nothing is left, because an empty slot is never kept.
+function withoutOption(slot : SlotDraft, optionIndex : number) : SlotDraft | null
+{
+    if (optionIndex < 0 || optionIndex >= slot.options.length)
+    {
+        return slot;
+    }
+    const options = slot.options.filter((_, index) => index !== optionIndex);
+    if (options.length === 0)
+    {
+        return null;
+    }
+    let preferred = slot.preferredIndex;
+    if (slot.preferredIndex === optionIndex)
+    {
+        preferred = 0;
+    }
+    else if (slot.preferredIndex > optionIndex)
+    {
+        preferred = slot.preferredIndex - 1;
+    }
+    return { options, preferredIndex: clamp(preferred, 0, options.length - 1) };
+}
+
+// The ids an alternative picker opened for one slot must refuse (already a choice there) and the ids it moves (used by another slot of the routine).
+export function alternativeTargets(state : RoutineEditorState, slotIndex : number) : { inSlot : ReadonlySet<number>; elsewhere : ReadonlySet<number> }
+{
+    const inSlot = new Set((state.slots[slotIndex]?.options ?? []).map((exercise) => exercise.id));
+    const elsewhere = new Set([...usedExerciseIds(state)].filter((id) => !inSlot.has(id)));
+    return { inSlot, elsewhere };
+}
+
 /*
  * RoutineEditorViewModel
- * Builds a routine as an ordered list of slots. Each slot holds one or more exercise options; the user marks which is the default and can reorder whole slots.
+ * Builds a routine as an ordered list of slots. Each slot holds one or more exercise options (alternatives to choose between on the day); the user marks which is the default and can reorder whole slots. An exercise appears at most once in a routine.
  */
 export class RoutineEditorViewModel implements Disposable
 {
@@ -164,18 +196,22 @@ export class RoutineEditorViewModel implements Disposable
         });
     }
 
+    // Adds one more choice to a slot. An exercise that already sits elsewhere in the routine moves here, so two exercises that were added one after the other can be turned into alternatives without removing one first. The slot it leaves keeps its other choices, or goes away when it had none.
     addOption(slotIndex : number, exerciseId : number) : void
     {
         this.update((state) =>
         {
             const exercise = state.availableExercises.find((candidate) => candidate.id === exerciseId);
             const slot = state.slots[slotIndex];
-            if (exercise == null || slot == null || slot.options.length >= MAX_SLOT_OPTIONS || usedExerciseIds(state).has(exerciseId))
+            if (exercise == null || slot == null || slot.options.length >= MAX_SLOT_OPTIONS || slot.options.some((option) => option.id === exerciseId))
             {
                 return state;
             }
-            const slots = [...state.slots];
-            slots[slotIndex] = { ...slot, options: [...slot.options, exercise] };
+            const slots = state.slots
+                .map((candidate, index) => index === slotIndex
+                    ? { ...candidate, options: [...candidate.options, exercise] }
+                    : withoutOption(candidate, candidate.options.findIndex((option) => option.id === exerciseId)))
+                .filter((candidate) : candidate is SlotDraft => candidate != null);
             return { ...state, slots };
         });
     }
@@ -190,24 +226,15 @@ export class RoutineEditorViewModel implements Disposable
             {
                 return state;
             }
+            const reduced = withoutOption(slot, optionIndex);
             const slots = [...state.slots];
-            if (slot.options.length <= 1)
+            if (reduced == null)
             {
                 slots.splice(slotIndex, 1);
             }
             else
             {
-                const options = slot.options.filter((_, index) => index !== optionIndex);
-                let preferred = slot.preferredIndex;
-                if (slot.preferredIndex === optionIndex)
-                {
-                    preferred = 0;
-                }
-                else if (slot.preferredIndex > optionIndex)
-                {
-                    preferred = slot.preferredIndex - 1;
-                }
-                slots[slotIndex] = { options, preferredIndex: clamp(preferred, 0, options.length - 1) };
+                slots[slotIndex] = reduced;
             }
             return { ...state, slots };
         });

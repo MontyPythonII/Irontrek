@@ -15,6 +15,9 @@ name: Active workout
 - assertVisible: "Upper Body"
 - assertVisible: "0 of 4 exercises done"
 - assertVisible: "Finish early"
+# The workout's elapsed time runs in the top bar.
+- assertVisible:
+    id: "workoutElapsed"
 
 - tapOn:
     id: "slot1-start"
@@ -54,11 +57,19 @@ name: Active workout
 - assertVisible:
     id: "routineCard-Upper Body"
 
-# The day log shows the routine as partial with the logged exercise.
+# The day log shows the routine as partial with the logged exercise, when the workout ran, and how the exercise went on the clock. The day's planned routine comes first in the log, so on any day but the sample plan's Upper Body day this one starts below the fold.
 - tapOn:
     id: "tab-Home"
 - tapOn:
     id: "todayLogButton"
+- scrollUntilVisible:
+    element:
+      id: "routineTimes-Upper Body"
+    direction: DOWN
+- scrollUntilVisible:
+    element:
+      id: "loggedTiming-Dumbbell Bench Press"
+    direction: DOWN
 - assertVisible: "Dumbbell Bench Press"
 - assertVisible: "3/4 sets"
 - back

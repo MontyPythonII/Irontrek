@@ -4,7 +4,7 @@ import { ScrollView, StyleSheet, View } from 'react-native';
 import { Button, Chip, IconButton, RadioButton, Text, TextInput, TouchableRipple } from 'react-native-paper';
 import * as Formatters from '../../domain/logic/Formatters';
 import { MAX_SLOT_OPTIONS } from '../../domain/model/Routine';
-import { useAppContainer, useObservable, useViewModel } from '../common/AppContext';
+import { useAppContainer, useObservable, useSettings, useViewModel } from '../common/AppContext';
 import { AppCard, EmptyState, IndexBadge, LoadingBox, SectionLabel } from '../components/Common';
 import { OverflowMenu } from '../components/OverflowMenu';
 import { ScreenScaffold } from '../components/ScreenScaffold';
@@ -12,14 +12,44 @@ import { RootParamList, useAppNavigation } from '../navigation/Routes';
 import { useAppTheme } from '../theme/AppTheme';
 import { AppIcons } from '../theme/Icons';
 import { ExercisePickerSheet } from './ExercisePickerSheet';
-import { initialRoutineEditorState, RoutineEditorViewModel, SlotDraft, usedExerciseIds } from './RoutineEditorViewModel';
+import { alternativeTargets, initialRoutineEditorState, RoutineEditorState, RoutineEditorViewModel, SlotDraft, usedExerciseIds } from './RoutineEditorViewModel';
 
 // Why the exercise picker is open: to append new slots or to add an option to one slot.
 type PickerTarget = { kind : 'newSlots' } | { kind : 'alternative'; slotIndex : number };
 
 /*
+ * PickerRules
+ * Which exercises the picker refuses and why, and which ones a pick moves out of another slot.
+ */
+interface PickerRules
+{
+    disabledIds : ReadonlySet<number>;
+    disabledLabel? : string;
+    movableIds? : ReadonlySet<number>;
+}
+
+// New slots can only take exercises the routine does not use yet. An alternative can also be one the routine already uses elsewhere, which then moves into the slot, so only that slot's own choices are refused.
+function pickerRules(state : RoutineEditorState, picker : PickerTarget) : PickerRules
+{
+    if (picker.kind === 'newSlots')
+    {
+        return { disabledIds: usedExerciseIds(state) };
+    }
+    const targets = alternativeTargets(state, picker.slotIndex);
+    return { disabledIds: targets.inSlot, disabledLabel: 'Already a choice here', movableIds: targets.elsewhere };
+}
+
+// What the list of a slot's choices says above it. With "Remember exercise choice" on, completing one of them makes it the selected one, so the workout opens on whichever was done last.
+export function choicesHint(rememberChoice : boolean) : string
+{
+    return rememberChoice
+        ? 'Choices · the selected one shows first. It changes to whichever you did last.'
+        : 'Choices · the selected one shows first when the workout starts.';
+}
+
+/*
  * RoutineEditorScreen
- * Create or edit a routine. Each slot card lists its exercise options; tapping one makes it the default, the × removes it, and "Add an alternative" adds a choice. Slots reorder with the arrows in their menu.
+ * Create or edit a routine. Each slot card lists its exercise options; tapping one makes it the default, the × removes it, and "Add an alternative" adds a choice (an exercise already in the routine moves into the slot). Slots reorder with the arrows in their menu.
  */
 export function RoutineEditorScreen() : React.JSX.Element
 {
@@ -102,7 +132,7 @@ export function RoutineEditorScreen() : React.JSX.Element
                 <ExercisePickerSheet
                     title={picker.kind === 'newSlots' ? 'Add exercises' : 'Add an alternative'}
                     exercises={state.availableExercises}
-                    disabledIds={usedExerciseIds(state)}
+                    {...pickerRules(state, picker)}
                     multiSelect={picker.kind === 'newSlots'}
                     onDismiss={() => setPicker(null)}
                     onConfirm={(ids) =>
@@ -145,6 +175,7 @@ interface SlotCardProps
 function SlotCard({ index, slot, isFirst, isLast, onSetPreferred, onRemoveOption, onAddAlternative, onMoveUp, onMoveDown, onRemoveSlot } : SlotCardProps) : React.JSX.Element
 {
     const theme = useAppTheme();
+    const settings = useSettings();
     const primary = slot.options[slot.preferredIndex] ?? slot.options[0];
     const summary = primary == null ? '' : Formatters.setsSummary(primary);
     return (
@@ -169,7 +200,9 @@ function SlotCard({ index, slot, isFirst, isLast, onSetPreferred, onRemoveOption
             </View>
             {slot.options.length > 1 ? (
                 <View style={styles.choices}>
-                    <Text variant="labelMedium" style={[styles.choicesLabel, { color: theme.colors.onSurfaceVariant }]}>Choices · the default is pre-selected when the workout starts</Text>
+                    <Text variant="labelMedium" style={[styles.choicesLabel, { color: theme.colors.onSurfaceVariant }]} testID={`choicesHint-${index + 1}`}>
+                        {choicesHint(settings.rememberAlternativeChoice)}
+                    </Text>
                     {slot.options.map((option, optionIndex) => (
                         <TouchableRipple key={option.id} onPress={() => onSetPreferred(optionIndex)} testID={`choice-${option.name}`}>
                             <View style={styles.row}>

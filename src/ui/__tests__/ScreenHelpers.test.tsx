@@ -8,7 +8,9 @@ import { CompletionStatus, DistanceUnit, ExerciseMetric, WeightUnit } from '../.
 import { buildDayRows, loggedTimingLabel, sectionDayState, workoutTimesLabel } from '../progress/DayDetailScreen';
 import { summaryFigures, totalTitle } from '../progress/ExerciseProgressScreen';
 import { DayDetailUiState, RoutineSection } from '../progress/ProgressViewModels';
-import { exerciseTimingLabel, performedLabel, repRangeHint, timeCheckDescription, timedDisplay, weightHelper } from '../workout/ActiveWorkoutScreen';
+import { pickerRowCaption } from '../routines/ExercisePickerSheet';
+import { choicesHint } from '../routines/RoutineEditorScreen';
+import { alternativesLabel, exerciseTimingLabel, performedLabel, repRangeHint, timeCheckDescription, timedDisplay, weightHelper } from '../workout/ActiveWorkoutScreen';
 import { ExerciseState, SetState, SlotState, WorkoutUiState } from '../workout/WorkoutModels';
 
 const today : LocalDate = LocalDate.of(2026, 10, 5);
@@ -99,6 +101,32 @@ describe('Active workout display helpers', () =>
         expect(timeCheckDescription(state, { slotIndex: 0, setIndex: 1, suggestedSeconds: 45, askedAt: 0 }))
             .toBe('Plank, set 2. Enter the time you actually did and that is what gets logged.');
         expect(timeCheckDescription(state, { slotIndex: 4, setIndex: 0, suggestedSeconds: 45, askedAt: 0 })).toMatch(/^Set 1\. /);
+    });
+
+    it('names the other exercises a slot could be next to its switch control', () =>
+    {
+        const pair = new SlotState([curl, bench], 1, new Map([[1, exerciseState(bench)]]));
+        expect(alternativesLabel(pair)).toBe('or Curl');
+        expect(alternativesLabel(new SlotState([curl, bench, plank], 0, new Map([[0, exerciseState(curl)]])))).toBe('or one of 2 others');
+    });
+});
+
+describe('Routine editor helpers', () =>
+{
+    const curl = Exercise.uniform({ name: 'Curl', sets: 3, value: 10, weight: 30 }).copy({ id: 2 });
+
+    it('captions a picker row with why it is refused, that it moves, or its sets', () =>
+    {
+        expect(pickerRowCaption(curl, true, false, 'Already a choice here')).toBe('Already a choice here');
+        expect(pickerRowCaption(curl, true, true, 'Already in this routine')).toBe('Already in this routine');
+        expect(pickerRowCaption(curl, false, true, 'Already a choice here')).toBe('In this routine · moves here');
+        expect(pickerRowCaption(curl, false, false, 'Already a choice here')).toBe('3 sets × 10 · 30 lbs');
+    });
+
+    it('explains which choice a workout opens on, depending on the remember setting', () =>
+    {
+        expect(choicesHint(true)).toBe('Choices · the selected one shows first. It changes to whichever you did last.');
+        expect(choicesHint(false)).toBe('Choices · the selected one shows first when the workout starts.');
     });
 });
 

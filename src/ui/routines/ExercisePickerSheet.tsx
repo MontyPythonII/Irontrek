@@ -7,22 +7,36 @@ import { BottomSheet } from '../components/BottomSheet';
 import { useAppTheme } from '../theme/AppTheme';
 import { AppIcons } from '../theme/Icons';
 
+const MOVES_HERE_LABEL : string = 'In this routine · moves here';
+
 interface ExercisePickerSheetProps
 {
     title : string;
     exercises : readonly Exercise[];
     disabledIds : ReadonlySet<number>;
+    disabledLabel? : string;
+    movableIds? : ReadonlySet<number>;
     multiSelect : boolean;
     onDismiss : () => void;
     onConfirm : (ids : number[]) => void;
     onCreateNew : () => void;
 }
 
+// What a picker row says under the exercise's name: why it cannot be picked, that picking it moves it from elsewhere in the routine, or its sets.
+export function pickerRowCaption(exercise : Exercise, disabled : boolean, movable : boolean, disabledLabel : string) : string
+{
+    if (disabled)
+    {
+        return disabledLabel;
+    }
+    return movable ? MOVES_HERE_LABEL : Formatters.setsSummary(exercise);
+}
+
 /*
  * ExercisePickerSheet
- * Bottom sheet for choosing exercises from the library. Multi-select adds several slots at once; single-select adds one option to an existing slot. Exercises already in the routine are disabled to prevent duplicates.
+ * Bottom sheet for choosing exercises from the library. Multi-select adds several slots at once; single-select adds one option to an existing slot. An exercise appears once in a routine, so the ones that cannot be picked are disabled with the reason, and the ones a pick would move from another slot say so.
  */
-export function ExercisePickerSheet({ title, exercises, disabledIds, multiSelect, onDismiss, onConfirm, onCreateNew } : ExercisePickerSheetProps) : React.JSX.Element
+export function ExercisePickerSheet({ title, exercises, disabledIds, disabledLabel = 'Already in this routine', movableIds, multiSelect, onDismiss, onConfirm, onCreateNew } : ExercisePickerSheetProps) : React.JSX.Element
 {
     const theme = useAppTheme();
     const [query, setQuery] = useState<string>('');
@@ -78,7 +92,9 @@ export function ExercisePickerSheet({ title, exercises, disabledIds, multiSelect
                                             : <RadioButton.Android value={String(item.id)} status={status} disabled={disabled} onPress={() => toggle(item.id)} testID={`pickRadio-${item.name}`} />}
                                         <View style={styles.optionText}>
                                             <Text variant="bodyLarge" numberOfLines={1} style={{ color: disabled ? theme.colors.onSurfaceVariant : theme.colors.onSurface }}>{item.name}</Text>
-                                            <Text variant="bodySmall" style={{ color: theme.colors.onSurfaceVariant }}>{disabled ? 'Already in this routine' : Formatters.setsSummary(item)}</Text>
+                                            <Text variant="bodySmall" style={{ color: theme.colors.onSurfaceVariant }} testID={`pickCaption-${item.name}`}>
+                                                {pickerRowCaption(item, disabled, movableIds?.has(item.id) === true, disabledLabel)}
+                                            </Text>
                                         </View>
                                     </View>
                                 </TouchableRipple>

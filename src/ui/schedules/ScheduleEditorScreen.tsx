@@ -30,7 +30,7 @@ export function ScheduleEditorScreen() : React.JSX.Element
     const container = useAppContainer();
     const navigation = useAppNavigation();
     const route = useRoute<RouteProp<RootParamList, 'ScheduleEditor'>>();
-    const viewModel = useViewModel(() => new ScheduleEditorViewModel(container.repository, route.params?.scheduleId ?? 0));
+    const viewModel = useViewModel(() => new ScheduleEditorViewModel(container.repository, route.params?.scheduleId ?? 0, container.settings.current().effectiveDate));
     const state = useObservable(viewModel.state, initialScheduleEditorState());
     const theme = useAppTheme();
     const [pickerDay, setPickerDay] = useState<number | null>(null);
@@ -123,7 +123,6 @@ export function ScheduleEditorScreen() : React.JSX.Element
                     />
                 ))}
 
-                {state.errorMessage != null ? <Text variant="bodyMedium" style={{ color: theme.colors.error }} testID="errorMessage">{state.errorMessage}</Text> : null}
                 <Button mode="contained" onPress={() => viewModel.save()} disabled={state.saving || state.saved} testID="saveButton">
                     {state.isEdit ? 'Save changes' : 'Create schedule'}
                 </Button>
@@ -136,6 +135,7 @@ export function ScheduleEditorScreen() : React.JSX.Element
             title={state.isEdit ? 'Edit schedule' : 'New schedule'}
             onBack={() => navigation.goBack()}
             actions={<Button onPress={() => viewModel.save()} disabled={state.loading || state.saving || state.saved || state.missing || state.loadFailed} testID="saveAction">Save</Button>}
+            errorMessage={state.errorMessage}
             insetBottom
             testID="scheduleEditor"
         >

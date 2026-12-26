@@ -5,6 +5,7 @@ import { LocalDate } from '../../domain/model/LocalDate';
 import { Routine, RoutineSlot } from '../../domain/model/Routine';
 import { ProgressEntry, WorkoutCompletion } from '../../domain/model/Tracking';
 import { CompletionStatus, DistanceUnit, ExerciseMetric, WeightUnit } from '../../domain/model/Units';
+import { nextFrameSize } from '../components/HeroSurface';
 import { buildDayRows, loggedTimingLabel, sectionDayState, workoutTimesLabel } from '../progress/DayDetailScreen';
 import { summaryFigures, totalTitle } from '../progress/ExerciseProgressScreen';
 import { DayDetailUiState, RoutineSection } from '../progress/ProgressViewModels';
@@ -226,5 +227,17 @@ describe('Exercise progress summary', () =>
         expect(figures.headlineLabel).toBe('Best reps (latest)');
         expect(figures.recordLabel).toBe('PR 20');
         expect(totalTitle(ExerciseMetric.DISTANCE)).toBe('Total distance');
+    });
+});
+
+describe('Hero card size', () =>
+{
+    it('keeps the held size when a layout pass changes nothing and takes the new one otherwise', () =>
+    {
+        const held = { width: 380, height: 420 };
+        expect(nextFrameSize(null, 380, 420)).toEqual(held);
+        expect(nextFrameSize(held, 380, 420)).toBe(held);
+        expect(nextFrameSize(held, 380, 468)).toEqual({ width: 380, height: 468 });
+        expect(nextFrameSize(held, 360, 420)).toEqual({ width: 360, height: 420 });
     });
 });

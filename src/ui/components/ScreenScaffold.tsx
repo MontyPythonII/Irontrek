@@ -45,6 +45,8 @@ interface ScreenScaffoldProps
     fab? : ReactNode;
     bottomBar? : ReactNode;
     snackbar? : SnackbarController;
+    // A form's validation message. It is pinned under the app bar because Save is offered both there and at the foot of the form, and a message inside a long form is off screen for one of the two.
+    errorMessage? : string | null;
     children : ReactNode;
     // Pushed screens own the bottom inset; tab screens sit above the navigation bar, which already accounts for it.
     insetBottom? : boolean;
@@ -56,7 +58,7 @@ interface ScreenScaffoldProps
  * ScreenScaffold
  * Standard page frame: a small top app bar, keyboard-aware content, an optional floating action button and bottom bar, and the snackbar host.
  */
-export function ScreenScaffold({ title, titleContent, onBack, actions, fab, bottomBar, snackbar, children, insetBottom = false, contentStyle, testID } : ScreenScaffoldProps) : React.JSX.Element
+export function ScreenScaffold({ title, titleContent, onBack, actions, fab, bottomBar, snackbar, errorMessage, children, insetBottom = false, contentStyle, testID } : ScreenScaffoldProps) : React.JSX.Element
 {
     const theme = useAppTheme();
     const insets = useSafeAreaInsets();
@@ -70,6 +72,7 @@ export function ScreenScaffold({ title, titleContent, onBack, actions, fab, bott
                     : <Appbar.Content title={title ?? ''} titleStyle={theme.fonts.titleLarge} style={onBack == null ? styles.titleInset : null} />}
                 {actions}
             </Appbar.Header>
+            {errorMessage != null ? <FormErrorBanner message={errorMessage} /> : null}
             <KeyboardAvoidingView style={styles.flex} behavior={Platform.OS === 'ios' ? 'padding' : 'height'}>
                 <View style={[styles.flex, { paddingBottom: bottomPadding }, contentStyle]}>
                     {children}
@@ -78,6 +81,17 @@ export function ScreenScaffold({ title, titleContent, onBack, actions, fab, bott
                 {bottomBar != null ? <View style={{ paddingBottom: insetBottom ? insets.bottom : 0, backgroundColor: theme.colors.surfaceContainer }}>{bottomBar}</View> : null}
             </KeyboardAvoidingView>
             {snackbar != null ? <SnackbarHost controller={snackbar} bottomOffset={bottomPadding + (fab != null ? 72 : 0)} /> : null}
+        </View>
+    );
+}
+
+// Stays until the form is edited, and is read out when it appears so a screen-reader user hears why Save did nothing.
+function FormErrorBanner({ message } : { message : string }) : React.JSX.Element
+{
+    const theme = useAppTheme();
+    return (
+        <View style={[styles.errorBanner, { backgroundColor: theme.colors.errorContainer }]} accessibilityRole="alert" accessibilityLiveRegion="polite">
+            <Text variant="bodyMedium" style={{ color: theme.colors.onErrorContainer }} testID="errorMessage">{message}</Text>
         </View>
     );
 }
@@ -113,5 +127,6 @@ const styles = StyleSheet.create({
     flex: { flex: 1 },
     titleInset: { marginLeft: 12 },
     fab: { position: 'absolute', right: 16, bottom: 16 },
+    errorBanner: { paddingHorizontal: 16, paddingVertical: 10 },
     snackbarHost: { position: 'absolute', left: 0, right: 0 }
 });

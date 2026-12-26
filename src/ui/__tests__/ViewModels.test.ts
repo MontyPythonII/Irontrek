@@ -339,6 +339,14 @@ describe('ScheduleEditorViewModel', () =>
         expect(active?.name).toBe('Base');
         expect(active?.days.map((day) => day.length)).toEqual([0, 1, 0, 0, 1, 0, 0]);
     });
+
+    // T2: a new schedule took its start date from the device's clock, whatever the app's "today" was.
+    it('starts a new schedule on the date it is given', async () =>
+    {
+        const viewModel = new ScheduleEditorViewModel(env.repository, 0, LocalDate.of(2026, 3, 2));
+        await until(() => viewModel.current, (value) => !value.loading);
+        expect(viewModel.current.startDate.toString()).toBe('2026-03-02');
+    });
 });
 
 describe('Sharing', () =>

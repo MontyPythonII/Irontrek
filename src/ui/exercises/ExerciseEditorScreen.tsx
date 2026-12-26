@@ -150,7 +150,6 @@ export function ExerciseEditorScreen() : React.JSX.Element
                     </View>
                 </AppCard>
 
-                {state.errorMessage != null ? <Text variant="bodyMedium" style={{ color: theme.colors.error }} testID="errorMessage">{state.errorMessage}</Text> : null}
                 <Button mode="contained" onPress={() => viewModel.save()} disabled={state.saving || state.saved} testID="saveButton">
                     {state.isEdit ? 'Save changes' : 'Create exercise'}
                 </Button>
@@ -160,7 +159,7 @@ export function ExerciseEditorScreen() : React.JSX.Element
 
     const noteInitial = noteTarget == null ? '' : (noteTarget < 0 ? state.uniform.note : state.perSet[noteTarget]?.note ?? '');
     return (
-        <ScreenScaffold title={state.isEdit ? 'Edit exercise' : 'New exercise'} onBack={() => navigation.goBack()} actions={saveAction} insetBottom testID="exerciseEditor">
+        <ScreenScaffold title={state.isEdit ? 'Edit exercise' : 'New exercise'} onBack={() => navigation.goBack()} actions={saveAction} errorMessage={state.errorMessage} insetBottom testID="exerciseEditor">
             {body()}
             {showRestDialog ? (
                 <DurationPickerDialog

@@ -111,7 +111,6 @@ export function RoutineEditorScreen() : React.JSX.Element
                         onRemoveSlot={() => viewModel.removeSlot(slotIndex)}
                     />
                 ))}
-                {state.errorMessage != null ? <Text variant="bodyMedium" style={{ color: theme.colors.error }} testID="errorMessage">{state.errorMessage}</Text> : null}
                 <Button mode="contained" onPress={() => viewModel.save()} disabled={state.saving || state.saved} testID="saveButton">
                     {state.isEdit ? 'Save changes' : 'Create routine'}
                 </Button>
@@ -124,6 +123,7 @@ export function RoutineEditorScreen() : React.JSX.Element
             title={state.isEdit ? 'Edit routine' : 'New routine'}
             onBack={() => navigation.goBack()}
             actions={<Button onPress={() => viewModel.save()} disabled={state.loading || state.saving || state.saved || state.missing || state.loadFailed} testID="saveAction">Save</Button>}
+            errorMessage={state.errorMessage}
             insetBottom
             testID="routineEditor"
         >

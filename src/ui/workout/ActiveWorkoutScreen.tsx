@@ -821,7 +821,7 @@ const styles = StyleSheet.create({
     bottomBar: { flexDirection: 'row', alignItems: 'center', padding: 16, gap: 12 },
     errorBanner: { flexDirection: 'row', alignItems: 'center', paddingLeft: 16, paddingRight: 8, paddingVertical: 4 },
     inlineRow: { flexDirection: 'row', alignItems: 'center' },
-    titleBlock: { marginLeft: 12 },
+    titleBlock: { marginLeft: 12, marginRight: 8 },
     elapsed: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 10, paddingVertical: 6, marginRight: 12 },
     elapsedText: { marginLeft: 6, fontVariant: ['tabular-nums'] },
     switchRow: { flexDirection: 'row', alignItems: 'center', marginTop: 10 },

@@ -63,6 +63,11 @@ name: Share and import
 - assertVisible:
     id: "linkedSchedule"
 - assertVisible: "Update my copy"
+# The preview and the update choices fill the screen, so the button is below them.
+- scrollUntilVisible:
+    element:
+      id: "importButton"
+    direction: DOWN
 - tapOn:
     id: "importButton"
 - assertVisible: ".*is already up to date"

@@ -27,7 +27,8 @@ export interface ScheduleEditorState
     saved : boolean;
 }
 
-export function initialScheduleEditorState() : ScheduleEditorState
+// A new schedule starts on the app's "today", which is the date override when one is set, so the day it is made on falls inside its own range on the Progress calendar.
+export function initialScheduleEditorState(today : LocalDate = LocalDate.now()) : ScheduleEditorState
 {
     return {
         loading: true,
@@ -35,7 +36,7 @@ export function initialScheduleEditorState() : ScheduleEditorState
         loadFailed: false,
         isEdit: false,
         name: '',
-        startDate: LocalDate.now(),
+        startDate: today,
         endDate: null,
         days: emptyWeek(),
         makeActive: true,
@@ -53,12 +54,13 @@ export function initialScheduleEditorState() : ScheduleEditorState
  */
 export class ScheduleEditorViewModel implements Disposable
 {
-    private readonly subject : ValueSubject<ScheduleEditorState> = new ValueSubject(initialScheduleEditorState());
+    private readonly subject : ValueSubject<ScheduleEditorState>;
     private readonly routinesSubscription : Unsubscribe;
     private disposed : boolean = false;
 
-    constructor(private readonly repository : WorkoutRepository, private readonly scheduleId : number = 0)
+    constructor(private readonly repository : WorkoutRepository, private readonly scheduleId : number = 0, today : LocalDate = LocalDate.now())
     {
+        this.subject = new ValueSubject(initialScheduleEditorState(today));
         this.routinesSubscription = repository.observeRoutines().subscribe((routines) => this.update((state) => ({ ...state, availableRoutines: routines })));
         void this.load();
     }

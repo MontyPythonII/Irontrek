@@ -1,7 +1,7 @@
 import { RouteProp, useRoute } from '@react-navigation/native';
 import * as Clipboard from 'expo-clipboard';
-import React, { useEffect, useState } from 'react';
-import { Platform, ScrollView, StyleSheet, View } from 'react-native';
+import React, { useEffect, useRef, useState } from 'react';
+import { Platform, ScrollView, ScrollViewInstance, StyleSheet, View } from 'react-native';
 import { Button, Checkbox, HelperText, RadioButton, Text, TextInput, TouchableRipple } from 'react-native-paper';
 import { DayIndex } from '../../domain/model/Schedule';
 import { useAppContainer, useObservable, useViewModel } from '../common/AppContext';
@@ -30,7 +30,18 @@ export function ImportScreen() : React.JSX.Element
     const state = useObservable(viewModel.state, initialImportState());
     const theme = useAppTheme();
     const [picking, setPicking] = useState<boolean>(false);
+    const scroller = useRef<ScrollViewInstance>(null);
     const scanned = route.params?.scanned;
+    const outcomeShown = state.importedMessage != null || state.importError != null;
+
+    // The outcome is added under the Import button, which sits at the bottom edge of the screen behind a schedule's preview, so the page follows it down once it has been laid out. Without that a failed import looks like a tap that did nothing, and Done stays out of sight.
+    const followOutcome = () : void =>
+    {
+        if (outcomeShown)
+        {
+            scroller.current?.scrollToEnd({ animated: true });
+        }
+    };
 
     // The scanner hands its result back through this screen's params; consume it once so a re-render does not re-apply it.
     useEffect(() =>
@@ -77,7 +88,7 @@ export function ImportScreen() : React.JSX.Element
 
     return (
         <ScreenScaffold title="Import" onBack={() => navigation.goBack()} insetBottom testID="importScreen">
-            <ScrollView contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
+            <ScrollView ref={scroller} contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled" onContentSizeChange={followOutcome}>
                 <Text variant="bodyMedium" style={{ color: theme.colors.onSurfaceVariant }}>
                     Paste a share code from another Iron Trek user. A new plan is added alongside yours. Scanning a schedule you already have updates your copy instead, keeping your weights, reps and history.
                 </Text>

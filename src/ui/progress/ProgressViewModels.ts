@@ -96,6 +96,19 @@ export function initialProgressGridState() : ProgressGridUiState
     return { loading: true, today: LocalDate.now(), cards: [] };
 }
 
+// Comparator that puts the larger value first and a missing one last.
+function newestFirst(a : number | null, b : number | null) : number
+{
+    const left = a ?? Number.NEGATIVE_INFINITY;
+    const right = b ?? Number.NEGATIVE_INFINITY;
+    if (left === right)
+    {
+        return 0;
+    }
+    return right > left ? 1 : -1;
+}
+
+// "Last trained" is the latest day a session belongs to, not when it was saved: a session back-filled for an earlier day must not make the exercise read as trained today. Cards are ordered by that day, then by save time, then by name; exercises without history come last.
 export function buildProgressCards(exercises : readonly Exercise[], summaries : ReadonlyMap<number, ProgressSummary>, sparklines : ReadonlyMap<number, SparklinePoint[]>) : ProgressCard[]
 {
     const cards = exercises.map((exercise) : ProgressCard =>
@@ -108,7 +121,7 @@ export function buildProgressCards(exercises : readonly Exercise[], summaries : 
             exercise,
             sessionCount: summary?.sessionCount ?? 0,
             lastCompletedAt,
-            lastDate: lastCompletedAt != null ? LocalDate.fromEpochMillis(lastCompletedAt) : null,
+            lastDate: summary?.lastDate ?? (lastCompletedAt != null ? LocalDate.fromEpochMillis(lastCompletedAt) : null),
             sparkline: points,
             peakWeight: peak != null && peak > 0 ? peak : null,
             percentChange: points.length >= 2 ? ProgressStats.percentChange(points[0] ?? 0, points[points.length - 1] ?? 0) : null
@@ -116,7 +129,8 @@ export function buildProgressCards(exercises : readonly Exercise[], summaries : 
     });
     return cards.sort((a, b) =>
     {
-        const byRecent = (b.lastCompletedAt ?? Number.MIN_SAFE_INTEGER) - (a.lastCompletedAt ?? Number.MIN_SAFE_INTEGER);
+        const byDay = newestFirst(a.lastDate?.toEpochDay() ?? null, b.lastDate?.toEpochDay() ?? null);
+        const byRecent = byDay !== 0 ? byDay : newestFirst(a.lastCompletedAt, b.lastCompletedAt);
         if (byRecent !== 0)
         {
             return byRecent;
@@ -155,18 +169,35 @@ export class ProgressGridViewModel implements Disposable
 
 /*
  * ExerciseProgressUiState
- * An exercise with its full session history normalised into its current units.
+ * An exercise with the session history that can share its charts, normalised into its current units. otherMetricCount is how many sessions were left out because they were logged before the exercise's metric was changed.
  */
 export interface ExerciseProgressUiState
 {
     loading : boolean;
     exercise : Exercise | null;
     entries : ProgressEntry[];
+    otherMetricCount : number;
 }
 
 export function initialExerciseProgressState() : ExerciseProgressUiState
 {
-    return { loading: true, exercise: null, entries: [] };
+    return { loading: true, exercise: null, entries: [], otherMetricCount: 0 };
+}
+
+// A session keeps the metric it was logged in. Only sessions in the exercise's current metric are charted: 200 reps logged before a switch to time would otherwise be drawn, and reported as a record, as 3:20.
+export function buildExerciseProgress(exercise : Exercise | null, entries : readonly ProgressEntry[]) : ExerciseProgressUiState
+{
+    if (exercise == null)
+    {
+        return { loading: false, exercise: null, entries: [], otherMetricCount: 0 };
+    }
+    const comparable = entries.filter((entry) => entry.metric === exercise.metric);
+    return {
+        loading: false,
+        exercise,
+        entries: ProgressStats.normalise(comparable, exercise.weightUnit, exercise.distanceUnit),
+        otherMetricCount: entries.length - comparable.length
+    };
 }
 
 /*
@@ -179,12 +210,7 @@ export class ExerciseProgressViewModel implements Disposable
 
     constructor(repository : WorkoutRepository, exerciseId : number)
     {
-        this.uiState = combineObservables(
-            [repository.observeExercise(exerciseId), repository.observeProgressForExercise(exerciseId)] as const,
-            (exercise, entries) : ExerciseProgressUiState => exercise == null
-                ? { loading: false, exercise: null, entries: [] }
-                : { loading: false, exercise, entries: ProgressStats.normalise(entries, exercise.weightUnit, exercise.distanceUnit) }
-        );
+        this.uiState = combineObservables([repository.observeExercise(exerciseId), repository.observeProgressForExercise(exerciseId)] as const, buildExerciseProgress);
     }
 
     dispose() : void
@@ -246,13 +272,28 @@ export interface DayDetailInputs
     routines : readonly Routine[];
 }
 
+// A plan saved before duplicates were refused can hold one routine twice on a day. Outcomes are kept per routine and day, so it gets one section: a second would list every exercise as not done and share the first one's list keys.
+function distinctRoutines(routines : readonly Routine[]) : Routine[]
+{
+    const seen = new Set<number>();
+    return routines.filter((routine) =>
+    {
+        if (seen.has(routine.id))
+        {
+            return false;
+        }
+        seen.add(routine.id);
+        return true;
+    });
+}
+
 // Attributes each logged exercise to the routine it was performed under, falling back to membership for entries without a routine id. Each entry is claimed by at most one section.
 export function buildDayDetail(inputs : DayDetailInputs) : DayDetailUiState
 {
     const { date, schedule, completions, routines } = inputs;
     const nameById = new Map(inputs.exercises.map((exercise) => [exercise.id, exercise.name]));
     const logged = inputs.entries.map((entry) : LoggedExercise => ({ entry, exerciseName: nameById.get(entry.exerciseId) ?? 'Deleted exercise' }));
-    const scheduled = schedule?.routinesFor(date) ?? [];
+    const scheduled = distinctRoutines(schedule?.routinesFor(date) ?? []);
     const claimed = new Set<number>();
     const claim = (id : number) : boolean =>
     {

@@ -33,8 +33,16 @@ export function ShareScreen() : React.JSX.Element
 
     const copy = async () : Promise<void> =>
     {
-        await Clipboard.setStringAsync(state.code);
-        snackbar.show('Code copied');
+        try
+        {
+            await Clipboard.setStringAsync(state.code);
+            snackbar.show('Code copied');
+        }
+        catch (error)
+        {
+            console.warn('Copying the share code failed', error);
+            snackbar.show('The code could not be copied.');
+        }
     };
 
     const send = async () : Promise<void> =>
@@ -98,8 +106,8 @@ export function ShareScreen() : React.JSX.Element
                     </Text>
                 ) : null}
                 <View style={styles.buttons}>
-                    <Button mode="outlined" icon={AppIcons.copy} onPress={() => void copy()} testID="copyCode">Copy code</Button>
-                    <Button mode="contained" icon={AppIcons.share} onPress={() => void send()} testID="sendCode">Send</Button>
+                    <Button mode="outlined" icon={AppIcons.copy} onPress={() => void copy()} disabled={state.rebuilding} testID="copyCode">Copy code</Button>
+                    <Button mode="contained" icon={AppIcons.share} onPress={() => void send()} disabled={state.rebuilding} testID="sendCode">Send</Button>
                 </View>
                 <AppCard style={styles.fullWidth}>
                     <Text variant="labelMedium" style={[styles.codeLabel, { color: theme.colors.onSurfaceVariant }]}>Share code</Text>

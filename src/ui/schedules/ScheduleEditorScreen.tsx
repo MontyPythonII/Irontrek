@@ -50,6 +50,10 @@ export function ScheduleEditorScreen() : React.JSX.Element
         {
             return <LoadingBox />;
         }
+        if (state.loadFailed)
+        {
+            return <EmptyState icon={AppIcons.eventBusy} title="Could not open this schedule" subtitle="Go back and try again." />;
+        }
         if (state.missing)
         {
             return <EmptyState icon={AppIcons.delete} title="Schedule not found" subtitle="It may have been deleted." />;
@@ -120,7 +124,7 @@ export function ScheduleEditorScreen() : React.JSX.Element
                 ))}
 
                 {state.errorMessage != null ? <Text variant="bodyMedium" style={{ color: theme.colors.error }} testID="errorMessage">{state.errorMessage}</Text> : null}
-                <Button mode="contained" onPress={() => viewModel.save()} disabled={state.saving} testID="saveButton">
+                <Button mode="contained" onPress={() => viewModel.save()} disabled={state.saving || state.saved} testID="saveButton">
                     {state.isEdit ? 'Save changes' : 'Create schedule'}
                 </Button>
             </ScrollView>
@@ -131,7 +135,7 @@ export function ScheduleEditorScreen() : React.JSX.Element
         <ScreenScaffold
             title={state.isEdit ? 'Edit schedule' : 'New schedule'}
             onBack={() => navigation.goBack()}
-            actions={<Button onPress={() => viewModel.save()} disabled={state.loading || state.saving || state.missing} testID="saveAction">Save</Button>}
+            actions={<Button onPress={() => viewModel.save()} disabled={state.loading || state.saving || state.saved || state.missing || state.loadFailed} testID="saveAction">Save</Button>}
             insetBottom
             testID="scheduleEditor"
         >
@@ -140,6 +144,7 @@ export function ScheduleEditorScreen() : React.JSX.Element
                 <RoutinePickerSheet
                     dayName={DayIndex.names[pickerDay] ?? ''}
                     routines={state.availableRoutines}
+                    takenIds={new Set((state.days[pickerDay] ?? []).map((routine) => routine.id))}
                     onDismiss={() => setPickerDay(null)}
                     onPick={(routineId) =>
                     {
@@ -208,12 +213,14 @@ interface RoutinePickerSheetProps
 {
     dayName : string;
     routines : readonly Routine[];
+    takenIds : ReadonlySet<number>;
     onDismiss : () => void;
     onPick : (routineId : number) => void;
     onCreateNew : () => void;
 }
 
-function RoutinePickerSheet({ dayName, routines, onDismiss, onPick, onCreateNew } : RoutinePickerSheetProps) : React.JSX.Element
+// Routines already on the day are shown but cannot be picked again, because a day tracks one outcome per routine.
+function RoutinePickerSheet({ dayName, routines, takenIds, onDismiss, onPick, onCreateNew } : RoutinePickerSheetProps) : React.JSX.Element
 {
     const theme = useAppTheme();
     return (
@@ -227,14 +234,18 @@ function RoutinePickerSheet({ dayName, routines, onDismiss, onPick, onCreateNew 
                         style={styles.sheetList}
                         data={routines}
                         keyExtractor={(routine) => String(routine.id)}
-                        renderItem={({ item }) => (
-                            <TouchableRipple onPress={() => onPick(item.id)} testID={`pickRoutine-${item.name}`}>
-                                <View style={styles.sheetItem}>
-                                    <Text variant="bodyLarge">{item.name}</Text>
-                                    <Text variant="bodySmall" style={{ color: theme.colors.onSurfaceVariant }}>{routineSummary(item)}</Text>
-                                </View>
-                            </TouchableRipple>
-                        )}
+                        renderItem={({ item }) =>
+                        {
+                            const taken = takenIds.has(item.id);
+                            return (
+                                <TouchableRipple onPress={() => onPick(item.id)} disabled={taken} testID={`pickRoutine-${item.name}`}>
+                                    <View style={styles.sheetItem}>
+                                        <Text variant="bodyLarge" style={{ color: taken ? theme.colors.onSurfaceDisabled : theme.colors.onSurface }}>{item.name}</Text>
+                                        <Text variant="bodySmall" style={{ color: theme.colors.onSurfaceVariant }}>{taken ? `Already on ${dayName}` : routineSummary(item)}</Text>
+                                    </View>
+                                </TouchableRipple>
+                            );
+                        }}
                     />
                 )}
                 <View style={[styles.row, styles.sheetActions]}>
@@ -253,9 +264,9 @@ const styles = StyleSheet.create({
     rowText: { marginHorizontal: 12 },
     form: { paddingHorizontal: 16, paddingBottom: 32, gap: 12 },
     divider: { marginVertical: 8 },
-    sheet: { paddingHorizontal: 20, paddingBottom: 24 },
+    sheet: { paddingHorizontal: 20, paddingBottom: 24, flexShrink: 1 },
     sheetEmpty: { paddingVertical: 16 },
-    sheetList: { maxHeight: 420, marginTop: 8 },
+    sheetList: { maxHeight: 420, marginTop: 8, flexShrink: 1 },
     sheetItem: { paddingVertical: 10 },
     sheetActions: { marginTop: 8 }
 });

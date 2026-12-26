@@ -113,7 +113,7 @@ export function ChipRow({ children, style } : { children : ReactNode; style? : S
     return <View style={[styles.chipRow, style]}>{children}</View>;
 }
 
-// Colour pair (foreground, background) for a day or routine outcome.
+// Colour pair (foreground, background) for a day or routine outcome, used for dots and tints. Badge text has its own inks, see statusBadgeColors.
 export function statusTint(state : DayState, theme : AppTheme) : [string, string]
 {
     switch (state)
@@ -126,6 +126,24 @@ export function statusTint(state : DayState, theme : AppTheme) : [string, string
             return [theme.status.danger, theme.status.dangerContainer];
         case DayState.UPCOMING:
             return [theme.status.info, theme.status.infoContainer];
+        default:
+            return [theme.colors.onSurfaceVariant, theme.colors.surfaceContainerHigh];
+    }
+}
+
+// Colour pair (text, background) for a status badge. The text uses the darker "on container" ink rather than the status colour, which is too faint for small text on its own container tint.
+export function statusBadgeColors(state : DayState, theme : AppTheme) : [string, string]
+{
+    switch (state)
+    {
+        case DayState.COMPLETED:
+            return [theme.status.onSuccessContainer, theme.status.successContainer];
+        case DayState.PARTIAL:
+            return [theme.status.onWarningContainer, theme.status.warningContainer];
+        case DayState.SKIPPED:
+            return [theme.status.onDangerContainer, theme.status.dangerContainer];
+        case DayState.UPCOMING:
+            return [theme.status.onInfoContainer, theme.status.infoContainer];
         default:
             return [theme.colors.onSurfaceVariant, theme.colors.surfaceContainerHigh];
     }
@@ -144,7 +162,7 @@ export function toDayState(status : CompletionStatus) : DayState
 export function StatusBadge({ state, label } : { state : DayState; label? : string }) : React.JSX.Element
 {
     const theme = useAppTheme();
-    const [foreground, background] = statusTint(state, theme);
+    const [foreground, background] = statusBadgeColors(state, theme);
     return (
         <View style={[styles.badge, { backgroundColor: background, borderRadius: theme.shapes.extraSmall }]}>
             <Text variant="labelMedium" style={{ color: foreground }}>{label ?? state.label}</Text>

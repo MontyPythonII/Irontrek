@@ -48,7 +48,7 @@ export interface ColorRoles
 
 /*
  * StatusColors
- * Semantic colours for workout outcomes that sit outside the Material roles. Tuned separately for light and dark so badges keep contrast in both.
+ * Semantic colours for workout outcomes that sit outside the Material roles. Tuned separately for light and dark so badges keep contrast in both. Each status has a colour for dots and tints, a container, and an "on container" ink for text drawn on that container: the status colour itself is too faint there for small text (3:1 for the light warning), while the inks stay above 4.5:1.
  */
 export interface StatusColors
 {
@@ -56,10 +56,13 @@ export interface StatusColors
     onSuccessContainer : string;
     successContainer : string;
     warning : string;
+    onWarningContainer : string;
     warningContainer : string;
     danger : string;
+    onDangerContainer : string;
     dangerContainer : string;
     info : string;
+    onInfoContainer : string;
     infoContainer : string;
 }
 
@@ -68,10 +71,13 @@ export const LIGHT_STATUS : StatusColors = {
     onSuccessContainer: '#1B5E20',
     successContainer: '#DDEFDD',
     warning: '#D9641A',
+    onWarningContainer: '#8F3E00',
     warningContainer: '#FFE5CF',
     danger: '#C62828',
+    onDangerContainer: '#9B1C1C',
     dangerContainer: '#FFDAD6',
     info: '#1565C0',
+    onInfoContainer: '#0D47A1',
     infoContainer: '#DCE9FB'
 };
 
@@ -80,10 +86,13 @@ export const DARK_STATUS : StatusColors = {
     onSuccessContainer: '#C8E6C9',
     successContainer: '#1E3A22',
     warning: '#FFB74D',
+    onWarningContainer: '#FFCC80',
     warningContainer: '#4A2E12',
     danger: '#EF9A9A',
+    onDangerContainer: '#FFCDD2',
     dangerContainer: '#5C1F1F',
     info: '#90CAF9',
+    onInfoContainer: '#BBDEFB',
     infoContainer: '#1C3350'
 };
 

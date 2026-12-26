@@ -100,4 +100,50 @@ describe('SettingsRepository', () =>
         expect(settings.lastRestSeconds).toBe(0);
         expect(new UserSettings({ accent: AccentPalette.GRAPHITE }).copy({}).accent).toBe(AccentPalette.GRAPHITE);
     });
+
+    // H1: screens read "today" from the snapshot, so it has to be published again once the calendar day changes.
+    it('publishes the snapshot again only when the calendar day has changed', async () =>
+    {
+        const repository = await SettingsRepository.load(new MemoryKeyValueStore());
+        const sunday = LocalDate.of(2026, 10, 4);
+        repository.refreshToday(sunday);
+        let published = 0;
+        const unsubscribe = repository.settings.subscribe(() => published++);
+        expect(published).toBe(1);
+        expect(repository.refreshToday(sunday)).toBe(false);
+        expect(published).toBe(1);
+        expect(repository.refreshToday(sunday.plusDays(1))).toBe(true);
+        expect(published).toBe(2);
+        expect(repository.refreshToday(sunday.plusDays(1))).toBe(false);
+        unsubscribe();
+    });
+
+    // X3: the value on screen has to be the one the next launch will read.
+    it('takes a change back when storage refuses it', async () =>
+    {
+        const store = new MemoryKeyValueStore();
+        const repository = await SettingsRepository.load(store);
+        jest.spyOn(store, 'setItem').mockRejectedValueOnce(new Error('disk full'));
+        const pending = repository.setShowDescriptions(false);
+        expect(repository.current().showDescriptions).toBe(false);
+        await expect(pending).rejects.toThrow('disk full');
+        expect(repository.current().showDescriptions).toBe(true);
+        expect(store.values.has('show_descriptions')).toBe(false);
+    });
+
+    it('keeps a newer change of the same setting when an older one fails late', async () =>
+    {
+        const store = new MemoryKeyValueStore();
+        const repository = await SettingsRepository.load(store);
+        let failFirst : (error : Error) => void = () => undefined;
+        jest.spyOn(store, 'setItem').mockImplementationOnce(() => new Promise<void>((_resolve, reject) =>
+        {
+            failFirst = reject;
+        }));
+        const first = repository.setAccent(AccentPalette.ROSE);
+        await repository.setAccent(AccentPalette.AZURE);
+        failFirst(new Error('disk full'));
+        await expect(first).rejects.toThrow('disk full');
+        expect(repository.current().accent).toBe(AccentPalette.AZURE);
+    });
 });

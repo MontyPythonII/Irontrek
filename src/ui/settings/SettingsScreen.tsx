@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { AppState, PermissionsAndroid, Platform, ScrollView, StyleSheet, View } from 'react-native';
 import { Button, Divider, Icon, Text, TouchableRipple } from 'react-native-paper';
 import { AccentPalette, ThemeMode } from '../../data/settings/SettingsRepository';
@@ -25,6 +25,9 @@ const WEIGHT_OPTIONS : SegmentOption<WeightUnit>[] = WeightUnit.entries.map((uni
 // Material You palettes exist from Android 12 (API 31); elsewhere the switch is hidden, as in the original.
 const SUPPORTS_DYNAMIC_COLOR : boolean = Platform.OS === 'android' && Number(Platform.Version) >= 31;
 
+// Only the Android module can say whether notifications are allowed and open their settings. Where it cannot, a row claiming "Notifications allowed" would be a guess, so there is none.
+const CAN_READ_NOTIFICATION_STATUS : boolean = Platform.OS === 'android' && IronTrekNative != null;
+
 /*
  * SettingsScreen
  * Grouped preferences: appearance, workout behaviour, data management (backup, restore, sample plan, resets), and a developer date override for previewing other days.
@@ -39,12 +42,19 @@ export function SettingsScreen() : React.JSX.Element
     const [pending, setPending] = useState<PendingAction | null>(null);
     const [showDatePicker, setShowDatePicker] = useState<boolean>(false);
 
+    // One backup at a time: a second tap while the file picker is opening would start a second save that the first then resolves as cancelled. "Backup saved" is only said when the file is known to have been written; the share sheet used off Android gives its own feedback and does not report back.
+    const backingUp = useRef<boolean>(false);
     const backUp = async () : Promise<void> =>
     {
+        if (backingUp.current)
+        {
+            return;
+        }
+        backingUp.current = true;
         try
         {
             const json = await viewModel.buildBackup();
-            if (await saveTextDocument(backupFileName(), 'application/json', json))
+            if (await saveTextDocument(backupFileName(), 'application/json', json) === 'saved')
             {
                 viewModel.notify('Backup saved');
             }
@@ -52,6 +62,10 @@ export function SettingsScreen() : React.JSX.Element
         catch (error)
         {
             viewModel.notify(`Backup failed: ${error instanceof Error ? error.message : String(error)}`);
+        }
+        finally
+        {
+            backingUp.current = false;
         }
     };
 
@@ -129,7 +143,7 @@ export function SettingsScreen() : React.JSX.Element
                     <ToggleRow title="Remember exercise choice" subtitle="Pre-select the alternative you picked last time" checked={settings.rememberAlternativeChoice} onCheckedChange={(enabled) => viewModel.setRememberAlternativeChoice(enabled)} testID="rememberChoiceToggle" />
                     <ToggleRow title="Barbell weight per side" subtitle="Type the plates on one side during a workout; the bar is added for you" checked={settings.barWeightPerSide} onCheckedChange={(enabled) => viewModel.setBarWeightPerSide(enabled)} testID="barPerSideToggle" />
                     <ToggleRow title="Background timer alerts" subtitle="Keep counting down and notify you when the app is not open" checked={settings.backgroundTimerAlerts} onCheckedChange={(enabled) => viewModel.setBackgroundTimerAlerts(enabled)} testID="backgroundAlertsToggle" />
-                    {settings.backgroundTimerAlerts ? <NotificationStatusRow /> : null}
+                    {settings.backgroundTimerAlerts && CAN_READ_NOTIFICATION_STATUS ? <NotificationStatusRow /> : null}
                 </AppCard>
 
                 <SectionLabel text="Data" />
@@ -231,19 +245,26 @@ function NotificationStatusRow() : React.JSX.Element
 
     const fix = async () : Promise<void> =>
     {
-        const permission = PermissionsAndroid.PERMISSIONS.POST_NOTIFICATIONS;
-        const needsRuntimePermission = Platform.OS === 'android' && Number(Platform.Version) >= 33 && !(await PermissionsAndroid.check(permission));
-        if (needsRuntimePermission)
+        try
         {
-            const result = await PermissionsAndroid.request(permission);
-            // A permanent denial no longer shows the prompt, so fall through to the settings page.
-            if (result !== PermissionsAndroid.RESULTS.NEVER_ASK_AGAIN)
+            const permission = PermissionsAndroid.PERMISSIONS.POST_NOTIFICATIONS;
+            const needsRuntimePermission = Platform.OS === 'android' && Number(Platform.Version) >= 33 && !(await PermissionsAndroid.check(permission));
+            if (needsRuntimePermission)
             {
-                refresh();
-                return;
+                const result = await PermissionsAndroid.request(permission);
+                // A permanent denial no longer shows the prompt, so fall through to the settings page.
+                if (result !== PermissionsAndroid.RESULTS.NEVER_ASK_AGAIN)
+                {
+                    refresh();
+                    return;
+                }
             }
+            IronTrekNative?.openNotificationSettings();
         }
-        IronTrekNative?.openNotificationSettings();
+        catch (error)
+        {
+            console.warn('Opening the notification permission failed', error);
+        }
     };
 
     return (

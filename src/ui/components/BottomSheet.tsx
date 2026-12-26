@@ -34,7 +34,7 @@ export function BottomSheet({ onDismiss, children, testID } : BottomSheetProps) 
                     testID={testID}
                 >
                     <View style={[styles.handle, { backgroundColor: theme.colors.onSurfaceVariant }]} />
-                    {children}
+                    <View style={styles.body}>{children}</View>
                 </View>
             </KeyboardAvoidingView>
         </Modal>
@@ -44,6 +44,8 @@ export function BottomSheet({ onDismiss, children, testID } : BottomSheetProps) 
 const styles = StyleSheet.create({
     flex: { flex: 1, justifyContent: 'flex-end' },
     scrim: { position: 'absolute', top: 0, right: 0, bottom: 0, left: 0 },
-    sheet: { paddingTop: 0 },
+    // The sheet is capped at 92% of the height left above the keyboard. Its body may shrink to fit that cap (content that scrolls gives up the height), and anything that still cannot fit is clipped rather than drawn past the sheet's edge.
+    sheet: { paddingTop: 0, overflow: 'hidden' },
+    body: { flexShrink: 1 },
     handle: { alignSelf: 'center', width: 32, height: 4, borderRadius: 2, marginTop: 22, marginBottom: 22, opacity: 0.4 }
 });

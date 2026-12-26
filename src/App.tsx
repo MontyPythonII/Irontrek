@@ -9,7 +9,8 @@ import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { AppContainer } from './app/AppContainer';
 import { ThemeMode } from './data/settings/SettingsRepository';
 import { AppNightMode, DynamicPaletteMap, IronTrekNative } from './native/IronTrekNative';
-import { AppContainerProvider, useSettings } from './ui/common/AppContext';
+import { AppContainerProvider, useAppContainer, useSettings } from './ui/common/AppContext';
+import { useDayRollover } from './ui/common/DayRollover';
 import { AppNavigator } from './ui/navigation/AppNavigator';
 import { RootParamList } from './ui/navigation/Routes';
 import { useSharedTextImport } from './ui/navigation/SharedText';
@@ -89,6 +90,7 @@ function applyNativeNightMode(mode : ThemeMode) : void
 function ThemedApp() : React.JSX.Element
 {
     const settings = useSettings();
+    useDayRollover(useAppContainer().settings);
     const systemDark = useColorScheme() === 'dark';
     const palette = useDynamicPalette(settings.dynamicColor);
     const theme = useMemo(() => buildAppTheme(settings, systemDark, palette), [settings, systemDark, palette]);

@@ -1,6 +1,7 @@
 import { Observable, ValueSubject } from '../../data/Observable';
 import { WorkoutRepository } from '../../data/repository/WorkoutRepository';
 import { SettingsRepository } from '../../data/settings/SettingsRepository';
+import { minutesField, secondsField, secondsFromFields } from '../../domain/logic/Durations';
 import * as Formatters from '../../domain/logic/Formatters';
 import { parseDoubleOrNull, parseIntOrNull, roundToInt } from '../../domain/logic/NumberFormat';
 import * as UnitConversion from '../../domain/logic/UnitConversion';
@@ -36,12 +37,13 @@ function sameDraft(a : SetDraft, b : SetDraft) : boolean
 
 /*
  * ExerciseEditorState
- * Complete form state for creating or editing an exercise, including validation feedback.
+ * Complete form state for creating or editing an exercise, including validation feedback. perSet can hold more rows than shownSets: rows hidden by a smaller set count are kept so they return when the count grows again.
  */
 export interface ExerciseEditorState
 {
     loading : boolean;
     missing : boolean;
+    loadFailed : boolean;
     isEdit : boolean;
     name : string;
     description : string;
@@ -53,6 +55,7 @@ export interface ExerciseEditorState
     setCount : string;
     uniform : SetDraft;
     perSet : SetDraft[];
+    shownSets : number;
     restSeconds : number;
     repRangeMin : string;
     repRangeMax : string;
@@ -68,6 +71,7 @@ export function initialEditorState() : ExerciseEditorState
     return {
         loading: true,
         missing: false,
+        loadFailed: false,
         isEdit: false,
         name: '',
         description: '',
@@ -79,6 +83,7 @@ export function initialEditorState() : ExerciseEditorState
         setCount: '3',
         uniform: EMPTY_DRAFT,
         perSet: [EMPTY_DRAFT, EMPTY_DRAFT, EMPTY_DRAFT],
+        shownSets: 3,
         restSeconds: 0,
         repRangeMin: '',
         repRangeMax: '',
@@ -105,8 +110,8 @@ function toDraft(set : ExerciseSet, metric : ExerciseMetric, weightUnit : Weight
     const timed = metric === ExerciseMetric.TIME;
     return {
         value: timed ? '' : Formatters.number(set.value),
-        minutes: timed && Math.trunc(seconds / 60) > 0 ? String(Math.trunc(seconds / 60)) : '',
-        seconds: timed && seconds % 60 > 0 ? String(seconds % 60) : '',
+        minutes: timed ? minutesField(seconds) : '',
+        seconds: timed ? secondsField(seconds) : '',
         weight: set.weight > 0 ? Formatters.number(set.weight) : '',
         perSide: perSideText(set.weight, weightUnit),
         note: set.note
@@ -133,50 +138,60 @@ function syncBarPair(draft : SetDraft, previous : SetDraft, unit : WeightUnit) :
     return draft;
 }
 
-function parseSet(draft : SetDraft, metric : ExerciseMetric) : ExerciseSet | null
+// Outcome of reading one set's fields: the set, or which field could not be read so the message can name it.
+type SetParse = { readonly ok : true; readonly set : ExerciseSet } | { readonly ok : false; readonly field : 'value' | 'weight' };
+
+// The amount a set is measured by: whole reps, a distance, or a time. Null when it is missing, zero or unreadable.
+function parseAmount(draft : SetDraft, metric : ExerciseMetric) : number | null
 {
-    let value : number;
     if (metric === ExerciseMetric.REPS)
     {
         const reps = parseIntOrNull(draft.value.trim());
-        if (reps == null || reps <= 0)
-        {
-            return null;
-        }
-        value = reps;
+        return reps != null && reps > 0 ? reps : null;
     }
-    else if (metric === ExerciseMetric.DISTANCE)
+    if (metric === ExerciseMetric.DISTANCE)
     {
         const distance = parseDoubleOrNull(draft.value.trim());
-        if (distance == null || distance <= 0)
-        {
-            return null;
-        }
-        value = distance;
+        return distance != null && distance > 0 ? distance : null;
     }
-    else
+    const total = secondsFromFields(draft.minutes, draft.seconds);
+    return total > 0 ? total : null;
+}
+
+// A blank weight means bodyweight and is stored as zero.
+function parseWeight(text : string) : number | null
+{
+    const trimmed = text.trim();
+    if (trimmed.length === 0)
     {
-        const minutes = parseIntOrNull(draft.minutes.trim()) ?? 0;
-        const seconds = parseIntOrNull(draft.seconds.trim()) ?? 0;
-        const total = minutes * 60 + seconds;
-        if (total <= 0 || seconds > 59)
-        {
-            return null;
-        }
-        value = total;
+        return 0;
     }
-    const weightText = draft.weight.trim();
-    let weight = 0;
-    if (weightText.length > 0)
+    const parsed = parseDoubleOrNull(trimmed);
+    return parsed != null && parsed >= 0 ? parsed : null;
+}
+
+function parseSet(draft : SetDraft, metric : ExerciseMetric) : SetParse
+{
+    const amount = parseAmount(draft, metric);
+    if (amount == null)
     {
-        const parsed = parseDoubleOrNull(weightText);
-        if (parsed == null || parsed < 0)
-        {
-            return null;
-        }
-        weight = parsed;
+        return { ok: false, field: 'value' };
     }
-    return new ExerciseSet(value, UnitConversion.snapWeightToHalf(weight), draft.note.trim());
+    const weight = parseWeight(draft.weight);
+    if (weight == null)
+    {
+        return { ok: false, field: 'weight' };
+    }
+    return { ok: true, set: new ExerciseSet(amount, UnitConversion.snapWeightToHalf(weight), draft.note.trim()) };
+}
+
+// Rows the per-set list starts with when "Same values for all sets" is switched off. An edited uniform row replaces every set, so what was just typed carries over. One that still equals set 1 was not edited, so rows that already differ are left alone and flipping the switch on and off by accident loses nothing.
+function rowsFromUniform(state : ExerciseEditorState) : SetDraft[]
+{
+    const first = state.perSet[0];
+    const untouched = first != null && sameDraft(first, state.uniform);
+    const length = Math.max(state.shownSets, state.perSet.length);
+    return Array.from({ length }, (_, index) => (untouched ? state.perSet[index] : undefined) ?? state.uniform);
 }
 
 function repDigits(text : string) : string
@@ -250,7 +265,21 @@ export class ExerciseEditorViewModel implements Disposable
         }
     }
 
+    // A load that fails must end the spinner. The form is not offered in its place: saving a blank one would overwrite the exercise that could not be read.
     private async load() : Promise<void>
+    {
+        try
+        {
+            await this.loadExercise();
+        }
+        catch (error)
+        {
+            console.warn('Loading the exercise failed', error);
+            this.update(() => ({ ...initialEditorState(), loading: false, loadFailed: true }));
+        }
+    }
+
+    private async loadExercise() : Promise<void>
     {
         if (this.exerciseId === 0)
         {
@@ -267,9 +296,12 @@ export class ExerciseEditorViewModel implements Disposable
         this.update(() => this.fromExercise(exercise));
     }
 
+    // The stored "same values" flag is only trusted while the sets really are the same. Post-workout defaults can make them differ, and opening such an exercise as uniform would show set 1 alone and flatten the rest on save.
     private fromExercise(exercise : Exercise) : ExerciseEditorState
     {
         const drafts = exercise.sets.map((set) => toDraft(set, exercise.metric, exercise.weightUnit));
+        const perSet = drafts.length === 0 ? [EMPTY_DRAFT] : drafts;
+        const first = perSet[0] ?? EMPTY_DRAFT;
         return {
             ...initialEditorState(),
             loading: false,
@@ -279,11 +311,12 @@ export class ExerciseEditorViewModel implements Disposable
             metric: exercise.metric,
             weightUnit: exercise.weightUnit,
             distanceUnit: exercise.distanceUnit,
-            uniformSets: exercise.uniformSets,
+            uniformSets: exercise.uniformSets && perSet.every((draft) => sameDraft(draft, first)),
             barExercise: exercise.barExercise,
-            setCount: String(Math.max(1, exercise.sets.length)),
-            uniform: drafts[0] ?? EMPTY_DRAFT,
-            perSet: drafts.length === 0 ? [EMPTY_DRAFT] : drafts,
+            setCount: String(perSet.length),
+            uniform: first,
+            perSet,
+            shownSets: perSet.length,
             restSeconds: exercise.restSeconds,
             repRangeMin: exercise.repRange != null ? String(exercise.repRange.min) : '',
             repRangeMax: exercise.repRange != null ? String(exercise.repRange.max) : ''
@@ -320,23 +353,20 @@ export class ExerciseEditorViewModel implements Disposable
         this.update((state) => ({ ...state, repRangeMax: repDigits(value), repRangeError: false, errorMessage: null }));
     }
 
-    // Switching to per-set copies the uniform row into every set so nothing typed is lost.
+    // Values follow the switch both ways so nothing typed is lost: the uniform row is carried into the sets when it is turned off, and set 1 becomes the uniform row when it is turned on.
     setUniform(uniform : boolean) : void
     {
         this.update((state) =>
         {
-            if (!uniform && state.uniformSets)
+            if (uniform === state.uniformSets)
             {
-                const parsed = parseIntOrNull(state.setCount);
-                const count = parsed == null ? state.perSet.length : Math.min(MAX_SETS, Math.max(1, parsed));
-                const perSet = Array.from({ length: count }, (_, index) =>
-                {
-                    const existing = state.perSet[index];
-                    return existing != null && !sameDraft(existing, EMPTY_DRAFT) ? existing : state.uniform;
-                });
-                return { ...state, uniformSets: false, perSet };
+                return state;
             }
-            return { ...state, uniformSets: uniform };
+            if (uniform)
+            {
+                return { ...state, uniformSets: true, uniform: state.perSet[0] ?? state.uniform, errorMessage: null };
+            }
+            return { ...state, uniformSets: false, perSet: rowsFromUniform(state), errorMessage: null };
         });
     }
 
@@ -350,16 +380,20 @@ export class ExerciseEditorViewModel implements Disposable
         }));
     }
 
+    // Typing a count only ever adds rows. Retyping "12" as "13" passes through "1", and cutting the list there would leave thirteen copies of set 1; rows hidden by a smaller count come back once the count covers them again.
     setSetCount(value : string) : void
     {
         this.update((state) =>
         {
             const digits = value.replace(/\D/g, '').slice(0, 2);
             const count = parseIntOrNull(digits);
-            const perSet = count != null && count >= 1 && count <= MAX_SETS
-                ? Array.from({ length: count }, (_, index) => state.perSet[index] ?? state.perSet[state.perSet.length - 1] ?? EMPTY_DRAFT)
-                : state.perSet;
-            return { ...state, setCount: digits, perSet, errorMessage: null };
+            if (count == null || count < 1 || count > MAX_SETS)
+            {
+                return { ...state, setCount: digits, errorMessage: null };
+            }
+            const filler = state.perSet[state.perSet.length - 1] ?? EMPTY_DRAFT;
+            const added = Array.from({ length: Math.max(0, count - state.perSet.length) }, () => filler);
+            return { ...state, setCount: digits, perSet: [...state.perSet, ...added], shownSets: count, errorMessage: null };
         });
     }
 
@@ -427,10 +461,11 @@ export class ExerciseEditorViewModel implements Disposable
         });
     }
 
+    // Saves once. The screen closes after a save, but its button stays pressable until the transition ends, and a second save of a new exercise would insert it again.
     save() : void
     {
         const state = this.current;
-        if (state.saving)
+        if (state.saving || state.saved || state.loading || state.missing || state.loadFailed || this.disposed)
         {
             return;
         }
@@ -446,18 +481,19 @@ export class ExerciseEditorViewModel implements Disposable
             this.update((current) => ({ ...current, errorMessage: `Enter between 1 and ${MAX_SETS} sets.` }));
             return;
         }
-        const drafts = state.uniformSets ? Array.from({ length: count }, () => state.uniform) : state.perSet.slice(0, count);
+        const drafts = Array.from({ length: count }, (_, index) => (state.uniformSets ? state.uniform : state.perSet[index]) ?? EMPTY_DRAFT);
         const sets : ExerciseSet[] = [];
-        for (let index = 0; index < drafts.length; index++)
+        for (const [index, draft] of drafts.entries())
         {
-            const parsed = parseSet(drafts[index] ?? EMPTY_DRAFT, state.metric);
-            if (parsed == null)
+            const parsed = parseSet(draft, state.metric);
+            if (!parsed.ok)
             {
+                const what = parsed.field === 'weight' ? 'weight' : `${state.metric.displayName.toLowerCase()} value`;
                 const label = state.uniformSets ? 'each set' : `set ${index + 1}`;
-                this.update((current) => ({ ...current, errorMessage: `Enter a valid ${state.metric.displayName.toLowerCase()} value for ${label}.` }));
+                this.update((current) => ({ ...current, errorMessage: `Enter a valid ${what} for ${label}.` }));
                 return;
             }
-            sets.push(parsed);
+            sets.push(parsed.set);
         }
         const repRange = this.resolveRepRange(state);
         if (!repRange.ok)

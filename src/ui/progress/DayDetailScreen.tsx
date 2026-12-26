@@ -7,10 +7,11 @@ import * as Formatters from '../../domain/logic/Formatters';
 import { Exercise } from '../../domain/model/Exercise';
 import { LocalDate } from '../../domain/model/LocalDate';
 import { useAppContainer, useObservable, useViewModel } from '../common/AppContext';
+import { reportFailure } from '../common/Reporting';
 import { AppCard, EmptyState, LoadingBox, SectionLabel, StatusBadge, toDayState } from '../components/Common';
 import { ConfirmDialog } from '../components/Dialogs';
 import { OverflowMenu } from '../components/OverflowMenu';
-import { ScreenScaffold } from '../components/ScreenScaffold';
+import { ScreenScaffold, useSnackbar } from '../components/ScreenScaffold';
 import { Navigate, RootParamList, useAppNavigation } from '../navigation/Routes';
 import { withAlpha } from '../theme/ColorMath';
 import { useAppTheme } from '../theme/AppTheme';
@@ -86,6 +87,7 @@ export function DayDetailScreen() : React.JSX.Element
     const date = useMemo(() => LocalDate.parse(route.params.date), [route.params.date]);
     const viewModel = useViewModel(() => new DayDetailViewModel(container.repository, container.settings, date));
     const state = useObservable(viewModel.uiState, initialDayDetailState(date));
+    const snackbar = useSnackbar();
     const [pendingDelete, setPendingDelete] = useState<LoggedExercise | null>(null);
     const rows = useMemo(() => buildDayRows(state), [state]);
 
@@ -142,7 +144,7 @@ export function DayDetailScreen() : React.JSX.Element
     };
 
     return (
-        <ScreenScaffold title={Formatters.longDate(date)} onBack={() => navigation.goBack()} testID="dayDetailScreen">
+        <ScreenScaffold title={Formatters.longDate(date)} onBack={() => navigation.goBack()} snackbar={snackbar} testID="dayDetailScreen">
             {body()}
             {pendingDelete != null ? (
                 <ConfirmDialog
@@ -152,7 +154,7 @@ export function DayDetailScreen() : React.JSX.Element
                     destructive
                     onConfirm={() =>
                     {
-                        void viewModel.deleteEntry(pendingDelete.entry.id);
+                        reportFailure(viewModel.deleteEntry(pendingDelete.entry.id), snackbar.show, 'That log entry could not be deleted.');
                         setPendingDelete(null);
                     }}
                     onDismiss={() => setPendingDelete(null)}

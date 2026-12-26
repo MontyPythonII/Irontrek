@@ -1,7 +1,7 @@
 import React, { ReactNode, useState } from 'react';
 import { ScrollView, StyleSheet, View } from 'react-native';
 import { Button, Dialog, Portal, Text, TextInput } from 'react-native-paper';
-import { parseIntOrNull } from '../../domain/logic/NumberFormat';
+import { MINUTES_DIGITS, minutesField, SECONDS_DIGITS, secondsField, secondsFromFields } from '../../domain/logic/Durations';
 import { useAppTheme } from '../theme/AppTheme';
 
 /*
@@ -78,26 +78,17 @@ interface DurationPickerDialogProps
     onDismiss : () => void;
 }
 
-const MAX_DURATION_SECONDS = 60 * 60;
-
 function digitsOnly(text : string, limit : number) : string
 {
     return text.replace(/\D/g, '').slice(0, limit);
 }
 
-// Picks a duration as minutes and seconds; returns total seconds. A clear action is offered when zero is a meaningful choice.
+// Picks a duration as minutes and seconds; returns total seconds. A clear action is offered when zero is a meaningful choice. The fields are read the same way as the exercise editor's, so a time typed there survives being edited here.
 export function DurationPickerDialog({ title, description, initialSeconds, allowClear, onConfirm, onDismiss } : DurationPickerDialogProps) : React.JSX.Element
 {
     const theme = useAppTheme();
-    const [minutes, setMinutes] = useState<string>(Math.floor(initialSeconds / 60) > 0 ? String(Math.floor(initialSeconds / 60)) : '');
-    const [seconds, setSeconds] = useState<string>(initialSeconds % 60 > 0 ? String(initialSeconds % 60) : '');
-
-    const total = () : number =>
-    {
-        const m = parseIntOrNull(minutes.trim()) ?? 0;
-        const s = parseIntOrNull(seconds.trim()) ?? 0;
-        return Math.min(MAX_DURATION_SECONDS, Math.max(0, m * 60 + s));
-    };
+    const [minutes, setMinutes] = useState<string>(minutesField(initialSeconds));
+    const [seconds, setSeconds] = useState<string>(secondsField(initialSeconds));
 
     return (
         <AppDialog
@@ -108,7 +99,7 @@ export function DurationPickerDialog({ title, description, initialSeconds, allow
                 <>
                     <Button onPress={onDismiss}>Cancel</Button>
                     {allowClear ? <Button onPress={() => onConfirm(0)}>Clear</Button> : null}
-                    <Button onPress={() => onConfirm(total())} testID="durationSave">Save</Button>
+                    <Button onPress={() => onConfirm(secondsFromFields(minutes, seconds))} testID="durationSave">Save</Button>
                 </>
             )}
         >
@@ -118,7 +109,7 @@ export function DurationPickerDialog({ title, description, initialSeconds, allow
                     mode="outlined"
                     label="Min"
                     value={minutes}
-                    onChangeText={(text) => setMinutes(digitsOnly(text, 3))}
+                    onChangeText={(text) => setMinutes(digitsOnly(text, MINUTES_DIGITS))}
                     keyboardType="number-pad"
                     style={styles.flex}
                     testID="durationMinutes"
@@ -128,7 +119,7 @@ export function DurationPickerDialog({ title, description, initialSeconds, allow
                     mode="outlined"
                     label="Sec"
                     value={seconds}
-                    onChangeText={(text) => setSeconds(digitsOnly(text, 2))}
+                    onChangeText={(text) => setSeconds(digitsOnly(text, SECONDS_DIGITS))}
                     keyboardType="number-pad"
                     style={styles.flex}
                     testID="durationSeconds"

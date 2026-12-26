@@ -92,17 +92,18 @@ export function ExerciseProgressScreen() : React.JSX.Element
         {
             return <EmptyState icon={AppIcons.showChart} title="Exercise not found" subtitle="It may have been deleted." />;
         }
+        const leftOut = state.otherMetricCount > 0 ? otherMetricNote(state.exercise, state.otherMetricCount) : null;
         if (state.entries.length === 0)
         {
             return (
                 <EmptyState
                     icon={AppIcons.showChart}
                     title="No progress data yet"
-                    subtitle="Complete workouts with this exercise to start tracking your progress."
+                    subtitle={leftOut ?? 'Complete workouts with this exercise to start tracking your progress.'}
                 />
             );
         }
-        return <ProgressCharts exercise={state.exercise} entries={state.entries} />;
+        return <ProgressCharts exercise={state.exercise} entries={state.entries} leftOutNote={leftOut} />;
     };
 
     return (
@@ -112,7 +113,14 @@ export function ExerciseProgressScreen() : React.JSX.Element
     );
 }
 
-function ProgressCharts({ exercise, entries } : { exercise : Exercise; entries : ProgressEntry[] }) : React.JSX.Element
+// Explains why older sessions are missing from the charts after the exercise's metric was changed.
+export function otherMetricNote(exercise : Exercise, count : number) : string
+{
+    const metric = exercise.metric.displayName.toLowerCase();
+    return `${Formatters.count(count, 'earlier session')} logged before this exercise was measured in ${metric} ${count === 1 ? 'is' : 'are'} not charted.`;
+}
+
+function ProgressCharts({ exercise, entries, leftOutNote } : { exercise : Exercise; entries : ProgressEntry[]; leftOutNote : string | null }) : React.JSX.Element
 {
     const theme = useAppTheme();
     const [showWeight, setShowWeight] = useState<boolean>(true);
@@ -215,6 +223,9 @@ function ProgressCharts({ exercise, entries } : { exercise : Exercise; entries :
                     />
                 </ChartCard>
             ) : null}
+            {leftOutNote != null
+                ? <Text variant="bodySmall" style={[styles.note, { color: theme.colors.onSurfaceVariant }]} testID="otherMetricNote">{leftOutNote}</Text>
+                : null}
         </ScrollView>
     );
 }
@@ -279,5 +290,6 @@ const styles = StyleSheet.create({
     chartHeader: { flexDirection: 'row', alignItems: 'flex-start' },
     flex: { flex: 1 },
     trailing: { marginTop: 12 },
-    chartBody: { marginTop: 12 }
+    chartBody: { marginTop: 12 },
+    note: { textAlign: 'center', paddingHorizontal: 8 }
 });

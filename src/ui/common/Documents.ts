@@ -18,15 +18,18 @@ export async function pickTextDocument(types : readonly string[] = TEXT_DOCUMENT
     return new File(asset.uri).text();
 }
 
-// Writes text to a file the user chooses. Android uses the system "create document" picker through the native module; elsewhere the file is staged in the cache and handed to the share sheet, whose "Save to Files" is the closest equivalent. Resolves false when the user cancelled.
-export async function saveTextDocument(fileName : string, mimeType : string, content : string) : Promise<boolean>
+// What became of a document handed to saveTextDocument. "shared" means it went to the share sheet, which does not report whether the user saved it anywhere or backed out.
+export type SaveOutcome = 'saved' | 'shared' | 'cancelled';
+
+// Writes text to a file the user chooses. Android uses the system "create document" picker through the native module; elsewhere the file is staged in the cache and handed to the share sheet, whose "Save to Files" is the closest equivalent.
+export async function saveTextDocument(fileName : string, mimeType : string, content : string) : Promise<SaveOutcome>
 {
     if (Platform.OS === 'android' && IronTrekNative != null)
     {
-        return IronTrekNative.saveDocument(fileName, mimeType, content);
+        return (await IronTrekNative.saveDocument(fileName, mimeType, content)) ? 'saved' : 'cancelled';
     }
     const file = new File(Paths.cache, fileName);
     file.write(content);
     await Sharing.shareAsync(file.uri, { mimeType, dialogTitle: fileName });
-    return true;
+    return 'shared';
 }

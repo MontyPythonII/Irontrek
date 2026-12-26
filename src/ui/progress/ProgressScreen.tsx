@@ -279,7 +279,6 @@ function ProgressGridTab() : React.JSX.Element
             numColumns={columns}
             keyExtractor={(card) => String(card.exercise.id)}
             contentContainerStyle={styles.grid}
-            columnWrapperStyle={columns > 1 ? styles.gridRow : undefined}
             renderItem={({ item, index }) => (
                 <View style={[styles.gridCell, columns > 1 && index % columns !== columns - 1 ? styles.gridCellGap : null, { maxWidth: (width - GRID_PADDING * 2 - GRID_GAP * (columns - 1)) / columns }]}>
                     <ProgressGridCard card={item} today={state.today} onPress={() => navigation.navigate('ExerciseProgress', { exerciseId: item.exercise.id })} />
@@ -344,8 +343,8 @@ const styles = StyleSheet.create({
     weekDate: { width: 52 },
     legend: { flexDirection: 'row', gap: 16 },
     legendDot: { width: 8, height: 8, borderRadius: 4, marginRight: 6 },
-    grid: { padding: GRID_PADDING },
-    gridRow: { marginBottom: GRID_GAP },
+    // The row spacing sits on the list itself. A row wrapper only exists with two or more columns, so spacing placed there leaves the cards touching on a one-column phone.
+    grid: { padding: GRID_PADDING, gap: GRID_GAP },
     gridCell: { flex: 1 },
     gridCellGap: { marginRight: GRID_GAP },
     trendBadge: { width: 32, height: 32, alignItems: 'center', justifyContent: 'center' },

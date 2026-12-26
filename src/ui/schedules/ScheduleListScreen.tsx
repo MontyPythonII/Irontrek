@@ -4,11 +4,12 @@ import { Appbar, Button, FAB, Text } from 'react-native-paper';
 import * as Formatters from '../../domain/logic/Formatters';
 import { DayIndex, Schedule } from '../../domain/model/Schedule';
 import { useAppContainer, useObservable, useViewModel } from '../common/AppContext';
+import { reportFailure } from '../common/Reporting';
 import { AppCard, EmptyState, IndexBadge, LoadingBox, SectionLabel } from '../components/Common';
 import { AppDialog } from '../components/Dialogs';
 import { AppSwitch } from '../components/Forms';
 import { OverflowMenu } from '../components/OverflowMenu';
-import { ScreenScaffold } from '../components/ScreenScaffold';
+import { ScreenScaffold, useSnackbar } from '../components/ScreenScaffold';
 import { useAppNavigation } from '../navigation/Routes';
 import { withAlpha } from '../theme/ColorMath';
 import { useAppTheme } from '../theme/AppTheme';
@@ -26,9 +27,15 @@ export function ScheduleListScreen() : React.JSX.Element
     const theme = useAppTheme();
     const viewModel = useViewModel(() => new ScheduleListViewModel(container.repository));
     const state = useObservable(viewModel.uiState, initialScheduleListState());
+    const snackbar = useSnackbar();
     const [pendingDelete, setPendingDelete] = useState<Schedule | null>(null);
     const onCreate = () : void => navigation.navigate('ScheduleEditor', {});
     const onImport = () : void => navigation.navigate('Import', {});
+    const deleteSchedule = (schedule : Schedule, withContents : boolean) : void =>
+    {
+        reportFailure(viewModel.delete(schedule, withContents), snackbar.show, `${schedule.name} could not be deleted.`);
+        setPendingDelete(null);
+    };
 
     const body = () : React.JSX.Element =>
     {
@@ -62,9 +69,9 @@ export function ScheduleListScreen() : React.JSX.Element
                     <ScheduleCard
                         index={index + 1}
                         schedule={item}
-                        onToggleActive={(active) => void viewModel.setActive(item, active)}
+                        onToggleActive={(active) => reportFailure(viewModel.setActive(item, active), snackbar.show, 'The active schedule could not be changed.')}
                         onEdit={() => navigation.navigate('ScheduleEditor', { scheduleId: item.id })}
-                        onDuplicate={() => void viewModel.duplicate(item)}
+                        onDuplicate={() => reportFailure(viewModel.duplicate(item), snackbar.show, `${item.name} could not be duplicated.`)}
                         onShare={() => navigation.navigate('Share', { kind: 'schedule', id: item.id })}
                         onDelete={() => setPendingDelete(item)}
                     />
@@ -78,6 +85,7 @@ export function ScheduleListScreen() : React.JSX.Element
             title="Schedules"
             actions={<Appbar.Action icon={AppIcons.download} onPress={onImport} accessibilityLabel="Import a share code" testID="importAction" />}
             fab={<FAB icon={AppIcons.add} label="New schedule" onPress={onCreate} testID="newScheduleFab" />}
+            snackbar={snackbar}
             testID="scheduleList"
         >
             {body()}
@@ -89,32 +97,13 @@ export function ScheduleListScreen() : React.JSX.Element
                     actions={(
                         <>
                             <Button onPress={() => setPendingDelete(null)}>Cancel</Button>
-                            <Button
-                                onPress={() =>
-                                {
-                                    void viewModel.delete(pendingDelete, false);
-                                    setPendingDelete(null);
-                                }}
-                                testID="deleteScheduleOnly"
-                            >
-                                Schedule only
-                            </Button>
-                            <Button
-                                textColor={theme.colors.error}
-                                onPress={() =>
-                                {
-                                    void viewModel.delete(pendingDelete, true);
-                                    setPendingDelete(null);
-                                }}
-                                testID="deleteWithContents"
-                            >
-                                Delete with contents
-                            </Button>
+                            <Button onPress={() => deleteSchedule(pendingDelete, false)} testID="deleteScheduleOnly">Schedule only</Button>
+                            <Button textColor={theme.colors.error} onPress={() => deleteSchedule(pendingDelete, true)} testID="deleteWithContents">Delete with contents</Button>
                         </>
                     )}
                 >
-                    <Text variant="bodyMedium" style={{ color: theme.colors.onSurfaceVariant }}>
-                        You can keep its routines and exercises for other schedules, or remove the ones nothing else uses.
+                    <Text variant="bodyMedium" style={{ color: theme.colors.onSurfaceVariant }} testID="deleteScheduleMessage">
+                        You can keep its routines and exercises for other schedules, or remove the ones nothing else uses. Removing an exercise also deletes its logged workout history.
                     </Text>
                 </AppDialog>
             ) : null}

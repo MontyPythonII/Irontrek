@@ -77,69 +77,79 @@ export class SettingsViewModel implements Disposable
         return this.settings.current();
     }
 
+    // The repository has already put the switch back when storage refused a change; this tells the user why it moved.
+    private save(change : Promise<void>) : void
+    {
+        change.catch((error : unknown) =>
+        {
+            console.warn('Saving a setting failed', error);
+            this.messages.emit('That setting could not be saved');
+        });
+    }
+
     setThemeMode(mode : ThemeMode) : void
     {
-        void this.settings.setThemeMode(mode);
+        this.save(this.settings.setThemeMode(mode));
     }
 
     setDynamicColor(enabled : boolean) : void
     {
-        void this.settings.setDynamicColor(enabled);
+        this.save(this.settings.setDynamicColor(enabled));
     }
 
     setAccent(accent : AccentPalette) : void
     {
-        void this.settings.setAccent(accent);
+        this.save(this.settings.setAccent(accent));
     }
 
     setDefaultWeightUnit(unit : WeightUnit) : void
     {
-        void this.settings.setDefaultWeightUnit(unit);
+        this.save(this.settings.setDefaultWeightUnit(unit));
     }
 
     setShowDescriptions(enabled : boolean) : void
     {
-        void this.settings.setShowDescriptions(enabled);
+        this.save(this.settings.setShowDescriptions(enabled));
     }
 
     setAutoStartRestTimer(enabled : boolean) : void
     {
-        void this.settings.setAutoStartRestTimer(enabled);
+        this.save(this.settings.setAutoStartRestTimer(enabled));
     }
 
     setKeepScreenOn(enabled : boolean) : void
     {
-        void this.settings.setKeepScreenOn(enabled);
+        this.save(this.settings.setKeepScreenOn(enabled));
     }
 
     setSoundCues(enabled : boolean) : void
     {
-        void this.settings.setSoundCues(enabled);
+        this.save(this.settings.setSoundCues(enabled));
     }
 
     setHapticCues(enabled : boolean) : void
     {
-        void this.settings.setHapticCues(enabled);
+        this.save(this.settings.setHapticCues(enabled));
     }
 
     setRememberAlternativeChoice(enabled : boolean) : void
     {
-        void this.settings.setRememberAlternativeChoice(enabled);
+        this.save(this.settings.setRememberAlternativeChoice(enabled));
     }
 
     setBackgroundTimerAlerts(enabled : boolean) : void
     {
-        void this.settings.setBackgroundTimerAlerts(enabled);
+        this.save(this.settings.setBackgroundTimerAlerts(enabled));
     }
 
     setBarWeightPerSide(enabled : boolean) : void
     {
-        void this.settings.setBarWeightPerSide(enabled);
+        this.save(this.settings.setBarWeightPerSide(enabled));
     }
 
     setDateOverride(date : LocalDate | null) : void
     {
-        void this.settings.setDateOverride(date);
+        this.save(this.settings.setDateOverride(date));
     }
 
     // Runs a confirmed action; failures surface as a message instead of an unhandled rejection.

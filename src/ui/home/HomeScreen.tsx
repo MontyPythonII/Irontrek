@@ -115,9 +115,10 @@ function TodaySection({ state, onStart, onOpenDay, onOpenSchedules } : TodaySect
     }
     return (
         <>
+            {/* The position is part of the key because older plans can hold one routine twice on a day. */}
             {state.todayRoutines.map((entry, index) => (
                 <TodayRoutineCard
-                    key={entry.routine.id}
+                    key={`${entry.routine.id}-${index}`}
                     entry={entry}
                     today={state.today}
                     showDateLabel={index === 0}
@@ -207,6 +208,7 @@ function TodayRoutineCard({ entry, today, showDateLabel, showDescriptions, onSta
                     buttonColor={onHero}
                     textColor={theme.colors.primary}
                     onPress={reviewOnly ? onView : onStart}
+                    disabled={!reviewOnly && routine.isEmpty}
                     style={styles.heroButton}
                     testID={`heroButton-${routine.id}`}
                 >
@@ -311,18 +313,21 @@ function UpcomingDayCard({ day, today, onPress } : { day : UpcomingDay; today : 
     );
 }
 
+// A routine with nothing in it cannot be trained, and starting it would only open the "Nothing to train" dead end, so its row is not a button.
 function QuickStartRow({ routine, onStart } : { routine : Routine; onStart : () => void }) : React.JSX.Element
 {
     const theme = useAppTheme();
+    const startable = !routine.isEmpty;
+    const summary = startable ? `${Formatters.count(routine.exerciseCount, 'exercise')} · ${Formatters.count(routine.totalSets, 'set')}` : 'No exercises yet';
     return (
-        <AppCard onPress={onStart} padding={0} contentStyle={styles.compactCard} testID={`quickStart-${routine.id}`} accessibilityLabel={`Start ${routine.name}`}>
+        <AppCard onPress={startable ? onStart : undefined} padding={0} contentStyle={styles.compactCard} testID={`quickStart-${routine.id}`} accessibilityLabel={`Start ${routine.name}`}>
             <View style={styles.row}>
                 <View style={styles.flex}>
                     <Text variant="titleMedium" numberOfLines={1}>{routine.name}</Text>
-                    <MutedText text={`${Formatters.count(routine.exerciseCount, 'exercise')} · ${Formatters.count(routine.totalSets, 'set')}`} />
+                    <MutedText text={summary} />
                 </View>
-                <View style={[styles.playCircle, { backgroundColor: theme.colors.primaryContainer }]}>
-                    <Icon source={AppIcons.play} size={24} color={theme.colors.onPrimaryContainer} />
+                <View style={[styles.playCircle, { backgroundColor: startable ? theme.colors.primaryContainer : theme.colors.surfaceContainerHigh }]}>
+                    <Icon source={AppIcons.play} size={24} color={startable ? theme.colors.onPrimaryContainer : theme.colors.onSurfaceDisabled} />
                 </View>
             </View>
         </AppCard>

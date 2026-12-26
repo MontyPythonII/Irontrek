@@ -216,6 +216,7 @@ type BooleanSettingKey = 'dynamicColor' | 'showDescriptions' | 'autoStartRestTim
 export class SettingsRepository
 {
     private readonly subject : ValueSubject<UserSettings>;
+    private publishedDay : LocalDate = LocalDate.now();
 
     private constructor(private readonly store : KeyValueStore, initial : UserSettings)
     {
@@ -333,15 +334,52 @@ export class SettingsRepository
         return this.edit({ dateOverride: date }, Keys.dateOverride, date?.toString() ?? '');
     }
 
+    // Screens derive "today" from this snapshot, and nothing else publishes it again when midnight passes while the app stays open. Publishing it once the calendar day has changed moves every observer on to the new day. Returns whether the day had changed.
+    refreshToday(today : LocalDate = LocalDate.now()) : boolean
+    {
+        if (today.equals(this.publishedDay))
+        {
+            return false;
+        }
+        this.publishedDay = today;
+        this.subject.set(this.subject.value.copy({}));
+        return true;
+    }
+
     private editBoolean(field : BooleanSettingKey, enabled : boolean) : Promise<void>
     {
         return this.edit({ [field]: enabled }, Keys[field], String(enabled));
     }
 
-    // Publishes the change immediately so the UI never waits on storage, then persists it.
+    // Publishes the change immediately so the UI never waits on storage, then persists it. If storage refuses, the change is taken back and the failure passed on: what is on screen has to be what the next launch will read.
     private async edit(changes : Partial<UserSettingsFields>, key : string, value : string) : Promise<void>
     {
-        this.subject.set(this.subject.value.copy(changes));
-        await this.store.setItem(key, value);
+        const before = this.subject.value;
+        this.subject.set(before.copy(changes));
+        try
+        {
+            await this.store.setItem(key, value);
+        }
+        catch (error)
+        {
+            this.subject.set(withoutFailedEdit(this.subject.value, changes, before));
+            throw error;
+        }
     }
+}
+
+// Restores only the fields that still hold what the failed edit set, so a newer edit of the same setting is not undone with it.
+function withoutFailedEdit(current : UserSettings, changes : Partial<UserSettingsFields>, before : UserSettings) : UserSettings
+{
+    const now : Record<string, unknown> = { ...current.fields() };
+    const previous : Record<string, unknown> = { ...before.fields() };
+    const restored : Record<string, unknown> = {};
+    for (const [field, value] of Object.entries(changes))
+    {
+        if (Object.is(now[field], value))
+        {
+            restored[field] = previous[field];
+        }
+    }
+    return current.copy(restored as Partial<UserSettingsFields>);
 }

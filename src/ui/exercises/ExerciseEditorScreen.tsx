@@ -2,6 +2,7 @@ import { RouteProp, useRoute } from '@react-navigation/native';
 import React, { useEffect, useState } from 'react';
 import { ScrollView, StyleSheet, View } from 'react-native';
 import { Button, Divider, Icon, IconButton, Text, TextInput } from 'react-native-paper';
+import { MINUTES_DIGITS, SECONDS_DIGITS } from '../../domain/logic/Durations';
 import * as Formatters from '../../domain/logic/Formatters';
 import { DistanceUnit, ExerciseMetric, WeightUnit } from '../../domain/model/Units';
 import { useAppContainer, useObservable, useViewModel } from '../common/AppContext';
@@ -45,14 +46,19 @@ export function ExerciseEditorScreen() : React.JSX.Element
     }, [state.saved, navigation]);
 
     const saveAction = (
-        <Button onPress={() => viewModel.save()} disabled={state.loading || state.saving || state.missing} testID="saveAction">Save</Button>
+        <Button onPress={() => viewModel.save()} disabled={state.loading || state.saving || state.saved || state.missing || state.loadFailed} testID="saveAction">Save</Button>
     );
+    const shownSets = state.perSet.slice(0, state.shownSets);
 
     const body = () : React.JSX.Element =>
     {
         if (state.loading)
         {
             return <LoadingBox />;
+        }
+        if (state.loadFailed)
+        {
+            return <EmptyState icon={AppIcons.timer} title="Could not open this exercise" subtitle="Go back and try again." />;
         }
         if (state.missing)
         {
@@ -103,8 +109,8 @@ export function ExerciseEditorScreen() : React.JSX.Element
                             onEditNote={() => setNoteTarget(-1)}
                             testPrefix="uniform"
                         />
-                    ) : state.perSet.map((draft, index) => (
-                        <View key={index} style={index < state.perSet.length - 1 ? styles.setSpacing : null}>
+                    ) : shownSets.map((draft, index) => (
+                        <View key={index} style={index < shownSets.length - 1 ? styles.setSpacing : null}>
                             <SetInputRow
                                 label={`Set ${index + 1}`}
                                 draft={draft}
@@ -145,7 +151,7 @@ export function ExerciseEditorScreen() : React.JSX.Element
                 </AppCard>
 
                 {state.errorMessage != null ? <Text variant="bodyMedium" style={{ color: theme.colors.error }} testID="errorMessage">{state.errorMessage}</Text> : null}
-                <Button mode="contained" onPress={() => viewModel.save()} disabled={state.saving} testID="saveButton">
+                <Button mode="contained" onPress={() => viewModel.save()} disabled={state.saving || state.saved} testID="saveButton">
                     {state.isEdit ? 'Save changes' : 'Create exercise'}
                 </Button>
             </ScrollView>
@@ -254,8 +260,8 @@ function SetInputRow({ label, draft, metric, weightUnit, distanceUnit, barExerci
             <View style={styles.fieldRow}>
                 {metric === ExerciseMetric.TIME ? (
                     <>
-                        <NumberField value={draft.minutes} label="Min" allowDecimal={false} onValueChange={(text) => onChange((current) => ({ ...current, minutes: text.slice(0, 3) }))} testID={`${testPrefix}-minutes`} />
-                        <NumberField value={draft.seconds} label="Sec" allowDecimal={false} onValueChange={(text) => onChange((current) => ({ ...current, seconds: text.slice(0, 2) }))} testID={`${testPrefix}-seconds`} />
+                        <NumberField value={draft.minutes} label="Min" allowDecimal={false} onValueChange={(text) => onChange((current) => ({ ...current, minutes: text.slice(0, MINUTES_DIGITS) }))} testID={`${testPrefix}-minutes`} />
+                        <NumberField value={draft.seconds} label="Sec" allowDecimal={false} onValueChange={(text) => onChange((current) => ({ ...current, seconds: text.slice(0, SECONDS_DIGITS) }))} testID={`${testPrefix}-seconds`} />
                     </>
                 ) : (
                     <>

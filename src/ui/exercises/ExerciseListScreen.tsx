@@ -5,10 +5,11 @@ import * as Formatters from '../../domain/logic/Formatters';
 import { Exercise } from '../../domain/model/Exercise';
 import { ExerciseMetric } from '../../domain/model/Units';
 import { useAppContainer, useObservable, useViewModel } from '../common/AppContext';
+import { reportFailure } from '../common/Reporting';
 import { AppCard, ChipRow, EmptyState, IndexBadge, LoadingBox, SectionLabel, StatChip } from '../components/Common';
 import { ConfirmDialog } from '../components/Dialogs';
 import { OverflowMenu } from '../components/OverflowMenu';
-import { ScreenScaffold } from '../components/ScreenScaffold';
+import { ScreenScaffold, useSnackbar } from '../components/ScreenScaffold';
 import { useAppNavigation } from '../navigation/Routes';
 import { useAppTheme } from '../theme/AppTheme';
 import { AppIcons } from '../theme/Icons';
@@ -24,6 +25,7 @@ export function ExerciseListScreen() : React.JSX.Element
     const navigation = useAppNavigation();
     const viewModel = useViewModel(() => new ExerciseListViewModel(container.repository, container.settings));
     const state = useObservable(viewModel.uiState, initialExerciseListState());
+    const snackbar = useSnackbar();
     const [pendingDelete, setPendingDelete] = useState<Exercise | null>(null);
     const [pendingClear, setPendingClear] = useState<Exercise | null>(null);
     const onCreate = () : void => navigation.navigate('ExerciseEditor', {});
@@ -32,6 +34,7 @@ export function ExerciseListScreen() : React.JSX.Element
         <ScreenScaffold
             title="Exercises"
             fab={<FAB icon={AppIcons.add} label="New exercise" onPress={onCreate} testID="newExerciseFab" />}
+            snackbar={snackbar}
             testID="exerciseList"
         >
             {state.loading ? <LoadingBox /> : (
@@ -48,7 +51,7 @@ export function ExerciseListScreen() : React.JSX.Element
                             sessionCount={state.summaries.get(item.id)?.sessionCount ?? 0}
                             showDescription={state.showDescriptions}
                             onEdit={() => navigation.navigate('ExerciseEditor', { exerciseId: item.id })}
-                            onDuplicate={() => void viewModel.duplicate(item)}
+                            onDuplicate={() => reportFailure(viewModel.duplicate(item), snackbar.show, `${item.name} could not be duplicated.`)}
                             onProgress={() => navigation.navigate('ExerciseProgress', { exerciseId: item.id })}
                             onClearHistory={() => setPendingClear(item)}
                             onDelete={() => setPendingDelete(item)}
@@ -65,7 +68,7 @@ export function ExerciseListScreen() : React.JSX.Element
                     destructive
                     onConfirm={() =>
                     {
-                        void viewModel.delete(pendingDelete);
+                        reportFailure(viewModel.delete(pendingDelete), snackbar.show, `${pendingDelete.name} could not be deleted.`);
                         setPendingDelete(null);
                     }}
                     onDismiss={() => setPendingDelete(null)}
@@ -79,7 +82,7 @@ export function ExerciseListScreen() : React.JSX.Element
                     destructive
                     onConfirm={() =>
                     {
-                        void viewModel.clearHistory(pendingClear);
+                        reportFailure(viewModel.clearHistory(pendingClear), snackbar.show, `The history for ${pendingClear.name} could not be cleared.`);
                         setPendingClear(null);
                     }}
                     onDismiss={() => setPendingClear(null)}

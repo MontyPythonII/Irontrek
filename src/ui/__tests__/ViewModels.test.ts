@@ -1,3 +1,4 @@
+import { MemoryKeyValueStore, SettingsRepository } from '../../data/settings/SettingsRepository';
 import * as ShareCodec from '../../data/share/ShareCodec';
 import { Exercise, ExerciseSet, RepRange } from '../../domain/model/Exercise';
 import { LocalDate } from '../../domain/model/LocalDate';
@@ -8,8 +9,8 @@ import { CompletionStatus, DistanceUnit, ExerciseMetric, WeightUnit } from '../.
 import { createTestEnvironment, firstValue, flush, TestEnvironment } from '../../testSupport/TestDatabase';
 import { ExerciseEditorViewModel } from '../exercises/ExerciseEditorViewModel';
 import { ExerciseListViewModel, filterExercises } from '../exercises/ExerciseListViewModel';
-import { HomeViewModel } from '../home/HomeViewModel';
-import { buildDayDetail, buildProgressCards, DayDetailViewModel, ExerciseProgressViewModel, groupByDate, ProgressGridViewModel } from '../progress/ProgressViewModels';
+import { HomeUiState, HomeViewModel } from '../home/HomeViewModel';
+import { buildDayDetail, buildExerciseProgress, buildProgressCards, DayDetailViewModel, ExerciseProgressViewModel, groupByDate, ProgressGridViewModel } from '../progress/ProgressViewModels';
 import { RoutineEditorViewModel } from '../routines/RoutineEditorViewModel';
 import { ImportViewModel } from '../schedules/ImportViewModel';
 import { ScheduleEditorViewModel } from '../schedules/ScheduleEditorViewModel';
@@ -696,5 +697,289 @@ describe('SettingsViewModel', () =>
         expect(await env.repository.getAllProgress()).toEqual([]);
         expect(await env.repository.getAllCompletions()).toEqual([]);
         expect((await env.repository.getAllExercises()).length).toBe(1);
+    });
+
+    // X3: the repository has already put the value back; the view model says why the switch moved.
+    it('says so when a setting cannot be saved, and shows the old value again', async () =>
+    {
+        const store = new MemoryKeyValueStore();
+        const settings = await SettingsRepository.load(store);
+        jest.spyOn(store, 'setItem').mockRejectedValue(new Error('disk full'));
+        jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+        const viewModel = new SettingsViewModel(env.repository, settings);
+        const messages : string[] = [];
+        viewModel.messages.subscribe((message) => messages.push(message));
+        viewModel.setShowDescriptions(false);
+        await flush();
+        expect(messages).toEqual(['That setting could not be saved']);
+        expect(settings.current().showDescriptions).toBe(true);
+        jest.restoreAllMocks();
+    });
+});
+
+describe('Editor audit fixes', () =>
+{
+    afterEach(() =>
+    {
+        jest.restoreAllMocks();
+    });
+
+    async function openExercise(exerciseId : number = 0) : Promise<ExerciseEditorViewModel>
+    {
+        const viewModel = new ExerciseEditorViewModel(env.repository, env.settings, exerciseId);
+        await until(() => viewModel.current, (value) => !value.loading);
+        return viewModel;
+    }
+
+    function pyramid(uniformSets : boolean) : Promise<number>
+    {
+        return env.repository.saveExercise(new Exercise({ name: 'Pyramid', uniformSets, sets: [new ExerciseSet(10, 100), new ExerciseSet(8, 110), new ExerciseSet(6, 120)] }));
+    }
+
+    // E1: a saved exercise has no empty rows, so the old "fill the empty rows" rule threw the edit away.
+    it('carries an edited uniform row into every set, and set 1 back into the uniform row', async () =>
+    {
+        const bench = await saveExercise('Bench');
+        const viewModel = await openExercise(bench.id);
+        viewModel.updateUniform((draft) => ({ ...draft, value: '12', weight: '110' }));
+        viewModel.setUniform(false);
+        expect(viewModel.current.perSet.map((draft) => [draft.value, draft.weight])).toEqual([['12', '110'], ['12', '110'], ['12', '110']]);
+        viewModel.updateSet(0, (draft) => ({ ...draft, value: '15' }));
+        viewModel.setUniform(true);
+        expect(viewModel.current.uniform.value).toBe('15');
+    });
+
+    it('leaves sets that differ alone when the switch is flipped on and off without an edit', async () =>
+    {
+        const viewModel = await openExercise(await pyramid(false));
+        viewModel.setUniform(true);
+        expect(viewModel.current.uniform.value).toBe('10');
+        viewModel.setUniform(false);
+        expect(viewModel.current.perSet.map((draft) => draft.value)).toEqual(['10', '8', '6']);
+    });
+
+    // D2 follow-up: a "same values" flag left behind by an older build must not hide sets 2 and 3 and flatten them on save.
+    it('opens per set when the stored "same values" flag no longer matches the sets', async () =>
+    {
+        const id = await pyramid(true);
+        const viewModel = await openExercise(id);
+        expect(viewModel.current.uniformSets).toBe(false);
+        viewModel.save();
+        await until(() => viewModel.current, (value) => value.saved);
+        const saved = (await env.repository.getExercise(id)) as Exercise;
+        expect(saved.sets.map((set) => set.value)).toEqual([10, 8, 6]);
+        expect(saved.uniformSets).toBe(false);
+    });
+
+    // E2: the Sec field takes two digits, so "90" has to mean a minute and a half rather than an error.
+    it('adds seconds above 59 to the minutes', async () =>
+    {
+        const viewModel = await openExercise();
+        viewModel.setName('Plank');
+        viewModel.setMetric(ExerciseMetric.TIME);
+        viewModel.setSetCount('1');
+        viewModel.updateUniform((draft) => ({ ...draft, seconds: '90' }));
+        viewModel.save();
+        await until(() => viewModel.current, (value) => value.saved);
+        const saved = (await env.repository.getAllExercises())[0] as Exercise;
+        expect(saved.sets.map((set) => set.value)).toEqual([90]);
+        const reopened = await openExercise(saved.id);
+        expect([reopened.current.uniform.minutes, reopened.current.uniform.seconds]).toEqual(['1', '30']);
+    });
+
+    // E3: retyping "3" as "13" passes through "1".
+    it('keeps the per-set rows while the set count is retyped', async () =>
+    {
+        const id = await pyramid(false);
+        const viewModel = await openExercise(id);
+        viewModel.setSetCount('1');
+        expect(viewModel.current.shownSets).toBe(1);
+        viewModel.setSetCount('');
+        expect(viewModel.current.shownSets).toBe(1);
+        viewModel.setSetCount('4');
+        expect(viewModel.current.shownSets).toBe(4);
+        expect(viewModel.current.perSet.map((draft) => draft.value)).toEqual(['10', '8', '6', '6']);
+        viewModel.setSetCount('2');
+        viewModel.save();
+        await until(() => viewModel.current, (value) => value.saved);
+        expect(((await env.repository.getExercise(id)) as Exercise).sets.map((set) => set.value)).toEqual([10, 8]);
+    });
+
+    // E4
+    it('names the field that could not be read', async () =>
+    {
+        const viewModel = await openExercise();
+        viewModel.setName('Squat');
+        viewModel.updateUniform((draft) => ({ ...draft, value: '5', weight: '1.2.3' }));
+        viewModel.save();
+        expect(viewModel.current.errorMessage).toBe('Enter a valid weight for each set.');
+        viewModel.setUniform(false);
+        viewModel.updateSet(0, (draft) => ({ ...draft, weight: '100' }));
+        viewModel.updateSet(2, (draft) => ({ ...draft, weight: '100' }));
+        viewModel.save();
+        expect(viewModel.current.errorMessage).toBe('Enter a valid weight for set 2.');
+        viewModel.updateSet(1, (draft) => ({ ...draft, weight: '', value: '0' }));
+        viewModel.save();
+        expect(viewModel.current.errorMessage).toBe('Enter a valid reps value for set 2.');
+    });
+
+    // E5: the buttons stay pressable until the screen has finished closing.
+    it('saves a new exercise, routine and schedule once however often Save is pressed', async () =>
+    {
+        const exerciseEditor = await openExercise();
+        exerciseEditor.setName('Row');
+        exerciseEditor.updateUniform((draft) => ({ ...draft, value: '8' }));
+        exerciseEditor.save();
+        exerciseEditor.save();
+        await until(() => exerciseEditor.current, (value) => value.saved);
+        exerciseEditor.save();
+        const row = (await env.repository.getAllExercises())[0] as Exercise;
+
+        const routineEditor = new RoutineEditorViewModel(env.repository);
+        await until(() => routineEditor.current, (value) => !value.loading && value.availableExercises.length === 1);
+        routineEditor.setName('Pull');
+        routineEditor.addSlots([row.id]);
+        routineEditor.save();
+        await until(() => routineEditor.current, (value) => value.saved);
+        routineEditor.save();
+
+        const scheduleEditor = new ScheduleEditorViewModel(env.repository);
+        await until(() => scheduleEditor.current, (value) => !value.loading);
+        scheduleEditor.setName('Plan');
+        scheduleEditor.save();
+        await until(() => scheduleEditor.current, (value) => value.saved);
+        scheduleEditor.save();
+        scheduleEditor.dispose();
+        routineEditor.dispose();
+
+        await flush();
+        expect((await env.repository.getAllExercises()).map((exercise) => exercise.name)).toEqual(['Row']);
+        expect((await env.repository.getAllRoutines()).map((routine) => routine.name)).toEqual(['Pull']);
+        expect((await env.repository.getAllSchedules()).map((schedule) => schedule.name)).toEqual(['Plan']);
+    });
+
+    // X1: a rejected read used to leave the spinner up for good.
+    it('leaves the spinner and offers no form when an item cannot be read', async () =>
+    {
+        jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+        jest.spyOn(env.repository, 'getExercise').mockRejectedValue(new Error('disk'));
+        jest.spyOn(env.repository, 'getRoutine').mockRejectedValue(new Error('disk'));
+        jest.spyOn(env.repository, 'getSchedule').mockRejectedValue(new Error('disk'));
+        const exerciseEditor = await openExercise(7);
+        const routineEditor = new RoutineEditorViewModel(env.repository, 7);
+        const scheduleEditor = new ScheduleEditorViewModel(env.repository, 7);
+        await until(() => routineEditor.current, (value) => !value.loading);
+        await until(() => scheduleEditor.current, (value) => !value.loading);
+        expect([exerciseEditor.current.loadFailed, routineEditor.current.loadFailed, scheduleEditor.current.loadFailed]).toEqual([true, true, true]);
+        exerciseEditor.setName('Ghost');
+        exerciseEditor.save();
+        expect(exerciseEditor.current.saving).toBe(false);
+        expect(exerciseEditor.current.errorMessage).toBeNull();
+        routineEditor.dispose();
+        scheduleEditor.dispose();
+    });
+
+    // H3: outcomes and paused sessions are kept per routine and day.
+    it('refuses a routine that is already on that day', async () =>
+    {
+        const legs = await saveRoutine('Legs', [await saveExercise('Squat')]);
+        const viewModel = new ScheduleEditorViewModel(env.repository);
+        await until(() => viewModel.current, (value) => !value.loading && value.availableRoutines.length === 1);
+        viewModel.addRoutine(1, legs.id);
+        viewModel.addRoutine(1, legs.id);
+        expect(viewModel.current.days[1]?.map((routine) => routine.name)).toEqual(['Legs']);
+        expect(viewModel.current.errorMessage).toBe('Legs is already on this day.');
+        viewModel.addRoutine(2, legs.id);
+        expect(viewModel.current.errorMessage).toBeNull();
+        expect(viewModel.current.days[2]?.map((routine) => routine.name)).toEqual(['Legs']);
+        viewModel.dispose();
+    });
+
+    // S12: the switch flips at once, while the code on screen is still the previous one.
+    it('marks the share code as being rebuilt until it matches the progress switch', async () =>
+    {
+        const legs = await saveRoutine('Legs', [await saveExercise('Squat')]);
+        const id = await env.repository.saveSchedule(new Schedule({ name: 'Plan', startDate: today, days: [[legs], [], [], [], [], [], []] }));
+        const viewModel = new ShareViewModel(env.repository, 'schedule', id);
+        await until(() => viewModel.current, (value) => !value.loading);
+        const withoutHistory = viewModel.current.code;
+        const pending = viewModel.setIncludeProgress(true);
+        expect(viewModel.current.includeProgress).toBe(true);
+        expect(viewModel.current.rebuilding).toBe(true);
+        expect(viewModel.current.code).toBe(withoutHistory);
+        await pending;
+        expect(viewModel.current.rebuilding).toBe(false);
+    });
+});
+
+describe('Home and progress audit fixes', () =>
+{
+    afterEach(() =>
+    {
+        jest.restoreAllMocks();
+    });
+
+    // H1: the tab screens stay mounted for the life of the process, so nothing else re-reads the date.
+    it('moves the dashboard on to the new day when midnight passes while the app stays open', async () =>
+    {
+        const squat = await saveExercise('Squat');
+        const legs = await saveRoutine('Legs', [squat]);
+        const arms = await saveRoutine('Arms', [squat]);
+        const id = await env.repository.saveSchedule(new Schedule({ name: 'Plan', startDate: today.minusDays(7), days: [[legs], [arms], [], [], [], [], []] }));
+        await env.repository.setActiveSchedule(id);
+        await env.settings.setDateOverride(null);
+        const clock = jest.spyOn(Date, 'now').mockReturnValue(new Date(2026, 9, 4, 23, 50).getTime());
+        env.settings.refreshToday();
+        const viewModel = new HomeViewModel(env.repository, env.settings);
+        const states : HomeUiState[] = [];
+        const unsubscribe = viewModel.uiState.subscribe((state) => states.push(state));
+        const shown = () : [string, string[]] | null =>
+        {
+            const latest = states[states.length - 1];
+            return latest == null ? null : [latest.today.toString(), latest.todayRoutines.map((item) => item.routine.name)];
+        };
+        await flush();
+        expect(shown()).toEqual(['2026-10-04', ['Legs']]);
+
+        clock.mockReturnValue(new Date(2026, 9, 5, 0, 1).getTime());
+        expect(env.settings.refreshToday()).toBe(true);
+        await flush();
+        expect(shown()).toEqual(['2026-10-05', ['Arms']]);
+        unsubscribe();
+    });
+
+    // P1: a session back-filled for last week is saved now, but the exercise was not trained today.
+    it('orders cards by the day last trained rather than by when the session was saved', () =>
+    {
+        const squat = new Exercise({ id: 1, name: 'Squat' });
+        const bench = new Exercise({ id: 2, name: 'Bench' });
+        const summaries = new Map<number, ProgressSummary>([
+            [1, { exerciseId: 1, sessionCount: 1, lastCompletedAt: 900, lastDate: today.minusDays(7) }],
+            [2, { exerciseId: 2, sessionCount: 1, lastCompletedAt: 100, lastDate: today.minusDays(1) }]
+        ]);
+        const cards = buildProgressCards([squat, bench], summaries, new Map());
+        expect(cards.map((card) => [card.exercise.name, card.lastDate?.toString()])).toEqual([['Bench', '2026-10-03'], ['Squat', '2026-09-27']]);
+    });
+
+    // P3: 200 reps logged before a switch to time would otherwise be charted, and reported as the record, as 3:20.
+    it('charts only the sessions logged in the exercise\'s current metric', () =>
+    {
+        const plank = new Exercise({ id: 1, name: 'Plank', metric: ExerciseMetric.TIME });
+        const reps = entry(1, null, 1, [new ExerciseSet(200, 0)], 1);
+        const timed = new ProgressEntry({ ...entry(1, null, 2, [new ExerciseSet(90, 0)], 2), metric: ExerciseMetric.TIME });
+        const state = buildExerciseProgress(plank, [reps, timed]);
+        expect(state.entries.map((item) => item.id)).toEqual([2]);
+        expect(state.otherMetricCount).toBe(1);
+        expect(buildExerciseProgress(null, [reps])).toEqual({ loading: false, exercise: null, entries: [], otherMetricCount: 0 });
+    });
+
+    // P4: plans saved before H3 can hold one routine twice on a day.
+    it('gives a routine that is on a day twice a single section', () =>
+    {
+        const squat = new Exercise({ id: 1, name: 'Squat' });
+        const legs = new Routine({ id: 10, name: 'Legs', slots: [new RoutineSlot([squat])] });
+        const schedule = new Schedule({ id: 5, name: 'Plan', startDate: today.minusDays(7), days: [[legs, legs], [], [], [], [], [], []] });
+        const state = buildDayDetail({ date: today, today, schedule, completions: [], entries: [entry(1, 10, 1, [new ExerciseSet(5, 100)], 1)], exercises: [squat], routines: [legs] });
+        expect(state.sections.map((section) => [section.routine.name, section.logged.length, section.notDone.length])).toEqual([['Legs', 1, 0]]);
     });
 });

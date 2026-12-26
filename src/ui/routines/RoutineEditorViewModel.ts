@@ -22,6 +22,7 @@ export interface RoutineEditorState
 {
     loading : boolean;
     missing : boolean;
+    loadFailed : boolean;
     isEdit : boolean;
     name : string;
     description : string;
@@ -35,7 +36,20 @@ export interface RoutineEditorState
 
 export function initialRoutineEditorState() : RoutineEditorState
 {
-    return { loading: true, missing: false, isEdit: false, name: '', description: '', slots: [], availableExercises: [], nameError: false, errorMessage: null, saving: false, saved: false };
+    return {
+        loading: true,
+        missing: false,
+        loadFailed: false,
+        isEdit: false,
+        name: '',
+        description: '',
+        slots: [],
+        availableExercises: [],
+        nameError: false,
+        errorMessage: null,
+        saving: false,
+        saved: false
+    };
 }
 
 export function usedExerciseIds(state : RoutineEditorState) : ReadonlySet<number>
@@ -88,7 +102,21 @@ export class RoutineEditorViewModel implements Disposable
         }
     }
 
+    // A load that fails must end the spinner. The form is not offered in its place: saving a blank one would overwrite the routine that could not be read.
     private async load() : Promise<void>
+    {
+        try
+        {
+            await this.loadRoutine();
+        }
+        catch (error)
+        {
+            console.warn('Loading the routine failed', error);
+            this.update((state) => ({ ...state, loading: false, loadFailed: true }));
+        }
+    }
+
+    private async loadRoutine() : Promise<void>
     {
         if (this.routineId === 0)
         {
@@ -224,10 +252,11 @@ export class RoutineEditorViewModel implements Disposable
         });
     }
 
+    // Saves once. The screen closes after a save, but its button stays pressable until the transition ends, and a second save of a new routine would insert it again.
     save() : void
     {
         const state = this.current;
-        if (state.saving)
+        if (state.saving || state.saved || state.loading || state.missing || state.loadFailed || this.disposed)
         {
             return;
         }

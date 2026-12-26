@@ -4,10 +4,11 @@ import { Button, FAB, Text } from 'react-native-paper';
 import * as Formatters from '../../domain/logic/Formatters';
 import { Routine } from '../../domain/model/Routine';
 import { useAppContainer, useObservable, useViewModel } from '../common/AppContext';
+import { reportFailure } from '../common/Reporting';
 import { AppCard, ChipRow, EmptyState, IndexBadge, LoadingBox, SectionLabel, StatChip } from '../components/Common';
 import { ConfirmDialog } from '../components/Dialogs';
 import { OverflowMenu } from '../components/OverflowMenu';
-import { ScreenScaffold } from '../components/ScreenScaffold';
+import { ScreenScaffold, useSnackbar } from '../components/ScreenScaffold';
 import { Navigate, useAppNavigation } from '../navigation/Routes';
 import { useAppTheme } from '../theme/AppTheme';
 import { AppIcons } from '../theme/Icons';
@@ -23,6 +24,7 @@ export function RoutineListScreen() : React.JSX.Element
     const navigation = useAppNavigation();
     const viewModel = useViewModel(() => new RoutineListViewModel(container.repository, container.settings));
     const state = useObservable(viewModel.uiState, initialRoutineListState());
+    const snackbar = useSnackbar();
     const [pendingDelete, setPendingDelete] = useState<Routine | null>(null);
     const onCreate = () : void => navigation.navigate('RoutineEditor', {});
 
@@ -58,7 +60,7 @@ export function RoutineListScreen() : React.JSX.Element
                         showDescription={state.showDescriptions}
                         onStart={() => Navigate.workout(navigation, item.id, state.activeSchedule?.id ?? null)}
                         onEdit={() => navigation.navigate('RoutineEditor', { routineId: item.id })}
-                        onDuplicate={() => void viewModel.duplicate(item)}
+                        onDuplicate={() => reportFailure(viewModel.duplicate(item), snackbar.show, `${item.name} could not be duplicated.`)}
                         onShare={() => navigation.navigate('Share', { kind: 'routine', id: item.id })}
                         onDelete={() => setPendingDelete(item)}
                     />
@@ -68,7 +70,7 @@ export function RoutineListScreen() : React.JSX.Element
     };
 
     return (
-        <ScreenScaffold title="Routines" fab={<FAB icon={AppIcons.add} label="New routine" onPress={onCreate} testID="newRoutineFab" />} testID="routineList">
+        <ScreenScaffold title="Routines" fab={<FAB icon={AppIcons.add} label="New routine" onPress={onCreate} testID="newRoutineFab" />} snackbar={snackbar} testID="routineList">
             {body()}
             {pendingDelete != null ? (
                 <ConfirmDialog
@@ -78,7 +80,7 @@ export function RoutineListScreen() : React.JSX.Element
                     destructive
                     onConfirm={() =>
                     {
-                        void viewModel.delete(pendingDelete);
+                        reportFailure(viewModel.delete(pendingDelete), snackbar.show, `${pendingDelete.name} could not be deleted.`);
                         setPendingDelete(null);
                     }}
                     onDismiss={() => setPendingDelete(null)}

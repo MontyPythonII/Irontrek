@@ -69,12 +69,13 @@ export function ExercisePickerSheet({ title, exercises, disabledIds, multiSelect
                             const disabled = disabledIds.has(item.id);
                             const checked = selected.includes(item.id);
                             const status = checked ? 'checked' : 'unchecked';
+                            // The control gets the row's handler too. Paper keeps a radio button touchable even without one, so a tap on the circle itself would otherwise be swallowed and select nothing.
                             return (
                                 <TouchableRipple onPress={() => toggle(item.id)} disabled={disabled} testID={`pick-${item.name}`}>
                                     <View style={styles.option}>
                                         {multiSelect
-                                            ? <Checkbox.Android status={status} disabled={disabled} />
-                                            : <RadioButton.Android value={String(item.id)} status={status} disabled={disabled} />}
+                                            ? <Checkbox.Android status={status} disabled={disabled} onPress={() => toggle(item.id)} testID={`pickBox-${item.name}`} />
+                                            : <RadioButton.Android value={String(item.id)} status={status} disabled={disabled} onPress={() => toggle(item.id)} testID={`pickRadio-${item.name}`} />}
                                         <View style={styles.optionText}>
                                             <Text variant="bodyLarge" numberOfLines={1} style={{ color: disabled ? theme.colors.onSurfaceVariant : theme.colors.onSurface }}>{item.name}</Text>
                                             <Text variant="bodySmall" style={{ color: theme.colors.onSurfaceVariant }}>{disabled ? 'Already in this routine' : Formatters.setsSummary(item)}</Text>
@@ -100,10 +101,11 @@ export function ExercisePickerSheet({ title, exercises, disabledIds, multiSelect
 
 const styles = StyleSheet.create({
     flex: { flex: 1 },
-    content: { paddingHorizontal: 20, paddingBottom: 24 },
+    // The content and its list may shrink, so on a short screen or above the keyboard the list gives up height and the action row stays in view.
+    content: { paddingHorizontal: 20, paddingBottom: 24, flexShrink: 1 },
     search: { marginTop: 12, marginBottom: 8 },
     emptyText: { paddingVertical: 24 },
-    list: { maxHeight: 420 },
+    list: { maxHeight: 420, flexShrink: 1 },
     option: { flexDirection: 'row', alignItems: 'center', paddingVertical: 6 },
     optionText: { flex: 1, marginLeft: 8 },
     actions: { flexDirection: 'row', alignItems: 'center', marginTop: 12 },

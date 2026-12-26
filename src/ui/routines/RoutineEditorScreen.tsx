@@ -45,6 +45,10 @@ export function RoutineEditorScreen() : React.JSX.Element
         {
             return <LoadingBox />;
         }
+        if (state.loadFailed)
+        {
+            return <EmptyState icon={AppIcons.repeat} title="Could not open this routine" subtitle="Go back and try again." />;
+        }
         if (state.missing)
         {
             return <EmptyState icon={AppIcons.delete} title="Routine not found" subtitle="It may have been deleted." />;
@@ -78,7 +82,7 @@ export function RoutineEditorScreen() : React.JSX.Element
                     />
                 ))}
                 {state.errorMessage != null ? <Text variant="bodyMedium" style={{ color: theme.colors.error }} testID="errorMessage">{state.errorMessage}</Text> : null}
-                <Button mode="contained" onPress={() => viewModel.save()} disabled={state.saving} testID="saveButton">
+                <Button mode="contained" onPress={() => viewModel.save()} disabled={state.saving || state.saved} testID="saveButton">
                     {state.isEdit ? 'Save changes' : 'Create routine'}
                 </Button>
             </ScrollView>
@@ -89,7 +93,7 @@ export function RoutineEditorScreen() : React.JSX.Element
         <ScreenScaffold
             title={state.isEdit ? 'Edit routine' : 'New routine'}
             onBack={() => navigation.goBack()}
-            actions={<Button onPress={() => viewModel.save()} disabled={state.loading || state.saving || state.missing} testID="saveAction">Save</Button>}
+            actions={<Button onPress={() => viewModel.save()} disabled={state.loading || state.saving || state.saved || state.missing || state.loadFailed} testID="saveAction">Save</Button>}
             insetBottom
             testID="routineEditor"
         >

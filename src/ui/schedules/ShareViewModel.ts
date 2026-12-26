@@ -8,7 +8,7 @@ import { ShareKind } from '../navigation/Routes';
 
 /*
  * ShareUiState
- * The share code for a routine or schedule plus an optional QR rendering of it, and whether a schedule's code carries the sender's workout history.
+ * The share code for a routine or schedule plus an optional QR rendering of it, and whether a schedule's code carries the sender's workout history. rebuilding is on while the code shown no longer matches the progress switch, so it must not be copied or sent yet.
  */
 export interface ShareUiState
 {
@@ -20,12 +20,24 @@ export interface ShareUiState
     qrTooLarge : boolean;
     canIncludeProgress : boolean;
     includeProgress : boolean;
+    rebuilding : boolean;
     error : string | null;
 }
 
 export function initialShareState() : ShareUiState
 {
-    return { loading: true, title: '', summary: '', code: '', qr: null, qrTooLarge: false, canIncludeProgress: false, includeProgress: false, error: null };
+    return {
+        loading: true,
+        title: '',
+        summary: '',
+        code: '',
+        qr: null,
+        qrTooLarge: false,
+        canIncludeProgress: false,
+        includeProgress: false,
+        rebuilding: false,
+        error: null
+    };
 }
 
 interface BuiltShare
@@ -66,14 +78,14 @@ export class ShareViewModel implements Disposable
         this.disposed = true;
     }
 
-    // The previous code stays on screen while the new one is built, so the toggle does not flash a spinner.
+    // The previous code stays on screen while the new one is built, so the toggle does not flash a spinner. It is flagged as being rebuilt meanwhile, because it no longer says what the switch does.
     setIncludeProgress(enabled : boolean) : Promise<void>
     {
         if (!this.current.canIncludeProgress || this.current.includeProgress === enabled)
         {
             return Promise.resolve();
         }
-        this.subject.update((state) => ({ ...state, includeProgress: enabled }));
+        this.subject.update((state) => ({ ...state, includeProgress: enabled, rebuilding: true }));
         return this.load();
     }
 
@@ -112,11 +124,12 @@ export class ShareViewModel implements Disposable
         {
             const built = await this.build(includeProgress);
             const qr = encodeQr(built.code);
-            next = { ...this.current, loading: false, error: null, ...built, qr, qrTooLarge: qr == null };
+            next = { ...this.current, loading: false, rebuilding: false, error: null, ...built, qr, qrTooLarge: qr == null };
         }
         catch (error)
         {
-            next = { ...this.current, loading: false, code: '', qr: null, qrTooLarge: false, error: error instanceof Error && error.message.length > 0 ? error.message : 'Could not build the share code' };
+            const message = error instanceof Error && error.message.length > 0 ? error.message : 'Could not build the share code';
+            next = { ...this.current, loading: false, rebuilding: false, code: '', qr: null, qrTooLarge: false, error: message };
         }
         if (!this.disposed && generation === this.generation)
         {

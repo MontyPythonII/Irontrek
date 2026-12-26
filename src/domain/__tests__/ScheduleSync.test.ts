@@ -110,6 +110,25 @@ describe('mergeExercise', () =>
         expect(merged.sets).toEqual([new ExerciseSet(10, 120), new ExerciseSet(9, 125), new ExerciseSet(9, 125)]);
         expect(merged).toMatchObject({ restSeconds: 90, repRange: new RepRange(6, 8) });
     });
+
+    // S1: training exactly the prescribed numbers leaves them equal to the version received last time, which must not read as untouched.
+    it('keeps a trained exercise\'s numbers even when they still equal the last version received', () =>
+    {
+        const incoming = base.copy({ sets: [new ExerciseSet(6, 140), new ExerciseSet(6, 140), new ExerciseSet(5, 140)] });
+        expect(mergeExercise(stored(base, 7), incoming, base, true).sets.map((set) => [set.value, set.weight])).toEqual([[10, 100], [10, 100], [10, 100]]);
+        expect(mergeExercise(stored(base, 7), incoming, base, false).sets.map((set) => [set.value, set.weight])).toEqual([[6, 140], [6, 140], [5, 140]]);
+    });
+
+    // S6: codes from the original app never carry rep ranges, so a missing one on a first update says nothing about the sender's plan.
+    it('leaves the recipient\'s rep range alone when a first update carries none', () =>
+    {
+        const local = stored(base.copy({ repRange: new RepRange(8, 12) }), 7);
+        expect(mergeExercise(local, exercise('a', 'Bench', 110), null).repRange).toEqual(new RepRange(8, 12));
+        expect(mergeExercise(local, exercise('a', 'Bench', 110).copy({ repRange: new RepRange(5, 8) }), null).repRange).toEqual(new RepRange(5, 8));
+        // Against a stored version, a range the sender took away is a real change.
+        const ranged = base.copy({ repRange: new RepRange(8, 12) });
+        expect(mergeExercise(stored(ranged, 7), base, ranged).repRange).toBeNull();
+    });
 });
 
 describe('planScheduleUpdate', () =>
@@ -367,5 +386,58 @@ describe('Updating from a code without sync ids', () =>
         expect(slotNames(routineOn(second, 0, 'Push'))).toEqual(['Bench', 'My Row']);
         expect(second.newExercises).toHaveLength(0);
         expect(isUpToDate(second.summary)).toBe(true);
+    });
+
+    // S2: the code holds Row once, while this phone stores one Row per routine, so pairing links only the row in Push.
+    it('does not add a second copy of an exercise the routine already holds as another row', () =>
+    {
+        const backRow = exercise('l-row-2', 'Row', 80, 3, 3);
+        const fly = exercise('l-fly', 'Fly', 30, 3, 4);
+        const mine = new Schedule({
+            id: 100,
+            syncId: 'l-plan',
+            name: 'Plan',
+            startDate: start,
+            days: [[routine('l-push', 'Push', [myBench, fly, myRow], 10)], [], [], [routine('l-back', 'Back', [backRow], 11)], [], [], []]
+        });
+        const plan = planScheduleUpdate(mine, code, null, { exercises: [], routines: [], newSyncId: counter() });
+        const back = routineOn(plan, 3, 'Back');
+        expect(slotNames(back)).toEqual(['Row']);
+        expect(back.slots[0].primary.id).toBe(3);
+        expect(plan.newExercises).toHaveLength(0);
+        expect(isUpToDate(plan.summary)).toBe(true);
+    });
+
+    it('still adds a second exercise that shares a name when the sender really has two', () =>
+    {
+        const twoCurls = schedule({ 0: [routine('r1', 'Arms', [exercise('c1', 'Curl', 20), exercise('c2', 'Curl', 30)])] });
+        const mine = schedule({ 0: [routine('r1', 'Arms', [exercise('c1', 'Curl', 20, 3, 1)], 10)] }, 100);
+        const plan = planScheduleUpdate(mine, twoCurls, schedule({ 0: [routine('r1', 'Arms', [exercise('c1', 'Curl', 20)])] }));
+        expect(slotNames(routineOn(plan, 0, 'Arms'))).toEqual(['Curl', 'Curl']);
+        expect(plan.newExercises.map((item) => item.syncId)).toEqual(['c2']);
+    });
+
+    // S7: a code without dates decodes with today as its start and no end; neither is the sender's.
+    it('keeps the recipient\'s dates when told the code carries none', () =>
+    {
+        const mine = local.copy({ startDate: start.minusDays(30), endDate: start.plusDays(60) });
+        const later = code.copy({ startDate: start.plusDays(5) });
+        const kept = planScheduleUpdate(mine, later, null, { exercises: [], routines: [], newSyncId: counter(), keepLocalDates: true });
+        expect(kept.schedule.startDate).toEqual(start.minusDays(30));
+        expect(kept.schedule.endDate).toEqual(start.plusDays(60));
+        const taken = planScheduleUpdate(mine, later, null, { exercises: [], routines: [], newSyncId: counter() });
+        expect(taken.schedule.startDate).toEqual(start.plusDays(5));
+        expect(taken.schedule.endDate).toBeNull();
+    });
+
+    it('reports which of the sender\'s ids the copy adopted', () =>
+    {
+        const sender = schedule({ 0: [routine('s-push', 'Push', [exercise('s-bench', 'Bench'), exercise('s-row', 'Row', 80)])] }).copy({ syncId: 's-plan' });
+        const plan = planScheduleUpdate(local, sender, null);
+        expect(plan.adopted.schedule).toBe(true);
+        expect([...plan.adopted.routines]).toEqual(['s-push']);
+        expect([...plan.adopted.exercises].sort()).toEqual(['s-bench', 's-row']);
+        const again = planScheduleUpdate(plan.schedule.copy({ id: 100 }), sender, plan.received);
+        expect(again.adopted).toEqual({ schedule: false, routines: new Set(), exercises: new Set() });
     });
 });

@@ -26,7 +26,7 @@ export interface UpdateTarget extends ScheduleChoice
 
 /*
  * ImportUiState
- * The pasted code, what it decodes to, which of this phone's schedules it would update (and the others it could update instead), and the outcome of importing it. linkedCopyId is the schedule that already carries the code's sync id, if any.
+ * The pasted code, what it decodes to, which of this phone's schedules it would update (and the others it could update instead), and the outcome of importing it. linkedCopyId is the schedule that already carries the code's sync id, if any. importedMessage means the code is in and there is nothing left to do; importError is a failed attempt that can be retried.
  */
 export interface ImportUiState
 {
@@ -40,11 +40,29 @@ export interface ImportUiState
     activateSchedule : boolean;
     importing : boolean;
     importedMessage : string | null;
+    importError : string | null;
 }
 
 export function initialImportState() : ImportUiState
 {
-    return { code: '', payload: null, error: null, target: null, choices: [], linkedCopyId: null, updateExisting: false, activateSchedule: true, importing: false, importedMessage: null };
+    return {
+        code: '',
+        payload: null,
+        error: null,
+        target: null,
+        choices: [],
+        linkedCopyId: null,
+        updateExisting: false,
+        activateSchedule: true,
+        importing: false,
+        importedMessage: null,
+        importError: null
+    };
+}
+
+function failureText(failure : unknown) : string
+{
+    return failure instanceof Error && failure.message.length > 0 ? failure.message : String(failure);
 }
 
 interface CopyLookup
@@ -130,7 +148,7 @@ export class ImportViewModel implements Disposable
     // Decoding is deferred a tick so typing stays responsive; a result is dropped if the text changed meanwhile.
     setCode(value : string) : void
     {
-        this.update((state) => ({ ...state, code: value, payload: null, error: null, ...NO_COPIES, updateExisting: false, importedMessage: null }));
+        this.update((state) => ({ ...state, code: value, payload: null, error: null, ...NO_COPIES, updateExisting: false, importedMessage: null, importError: null }));
         if (value.trim().length === 0)
         {
             return;
@@ -157,8 +175,15 @@ export class ImportViewModel implements Disposable
         {
             return;
         }
-        const target = await this.describeTarget(choice, scheduleId === state.linkedCopyId ? 'linked' : 'chosen', state.payload.schedule);
-        this.update((current) => current.code !== state.code ? current : { ...current, target, updateExisting: true });
+        try
+        {
+            const target = await this.describeTarget(choice, scheduleId === state.linkedCopyId ? 'linked' : 'chosen', state.payload.schedule);
+            this.update((current) => current.code !== state.code ? current : { ...current, target, updateExisting: true, importError: null });
+        }
+        catch (failure)
+        {
+            this.update((current) => current.code !== state.code ? current : { ...current, importError: `That schedule could not be opened: ${failureText(failure)}` });
+        }
     }
 
     // The preview and the existing-copy check land together, so Import can never run as a fresh import before the app knows an update was possible.
@@ -173,6 +198,10 @@ export class ImportViewModel implements Disposable
         catch (failure)
         {
             error = failure instanceof Error && failure.message.length > 0 ? failure.message : 'This code could not be read.';
+        }
+        if (this.disposed)
+        {
+            return;
         }
         const copies = payload?.kind === 'schedule' ? await this.lookUpCopies(payload.schedule) : NO_COPIES;
         this.update((state) => state.code !== code ? state : { ...state, payload, error, ...copies, updateExisting: copies.target != null });
@@ -202,25 +231,35 @@ export class ImportViewModel implements Disposable
         return { id: choice.id, name: choice.name, match, firstUpdate };
     }
 
+    // A code is imported once: a second press, or one after it succeeded, does nothing, while a failed attempt can be repeated. The outcome is only shown against the code it belongs to; if the text changed while the write ran, the screen is already about another code.
     async import() : Promise<void>
     {
         const state = this.current;
         const payload = state.payload;
-        if (payload == null || state.importing)
+        if (payload == null || state.importing || state.importedMessage != null)
         {
             return;
         }
-        this.update((current) => ({ ...current, importing: true }));
-        let message : string;
+        this.update((current) => ({ ...current, importing: true, importError: null }));
+        let outcome : Partial<ImportUiState>;
         try
         {
-            message = await this.store(payload, state);
+            outcome = { importedMessage: await this.store(payload, state) };
         }
         catch (failure)
         {
-            message = `Import failed: ${failure instanceof Error ? failure.message : String(failure)}`;
+            const importError = `${state.target != null && state.updateExisting ? 'Update' : 'Import'} failed: ${failureText(failure)}`;
+            outcome = { importError, ...(payload.kind === 'schedule' ? await this.refreshCopies(payload.schedule, state.target) : {}) };
         }
-        this.update((current) => ({ ...current, importing: false, importedMessage: message }));
+        this.update((current) => current.code !== state.code ? { ...current, importing: false } : { ...current, importing: false, ...outcome });
+    }
+
+    // The usual reason an update fails is that its target is gone, so the choices are read again before a retry. A target that still exists stays the user's choice; one that does not is replaced by whatever the lookup finds now.
+    private async refreshCopies(schedule : Schedule, target : UpdateTarget | null) : Promise<Partial<ImportUiState>>
+    {
+        const copies = await this.lookUpCopies(schedule);
+        const stillThere = target != null && copies.choices.some((choice) => choice.id === target.id);
+        return stillThere ? { choices: copies.choices, linkedCopyId: copies.linkedCopyId } : { ...copies, updateExisting: copies.target != null };
     }
 
     private async store(payload : ShareCodec.SharePayload, state : ImportUiState) : Promise<string>
@@ -232,7 +271,7 @@ export class ImportViewModel implements Disposable
         }
         if (state.target != null && state.updateExisting)
         {
-            const summary = await this.repository.updateSharedSchedule(state.target.id, payload.schedule);
+            const summary = await this.repository.updateSharedSchedule(state.target.id, payload.schedule, { dated: payload.dated });
             return describeUpdate(state.target.name, summary);
         }
         // A second, separate copy must not share sync ids with the linked one, or later updates could not tell them apart.

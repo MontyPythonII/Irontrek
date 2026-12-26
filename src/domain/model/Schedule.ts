@@ -93,15 +93,17 @@ export class Schedule implements ScheduleFields
         return this.days.filter((day) => day.length > 0).length;
     }
 
+    // Each routine once, however many days use it. Routines that are not stored yet (a decoded share code) all carry id 0, so those are told apart by identity.
     get allRoutines() : Routine[]
     {
-        const seen = new Set<number>();
+        const seenIds = new Set<number>();
         const result : Routine[] = [];
         for (const routine of this.days.flat())
         {
-            if (!seen.has(routine.id))
+            const seen = routine.id === 0 ? result.includes(routine) : seenIds.has(routine.id);
+            if (!seen)
             {
-                seen.add(routine.id);
+                seenIds.add(routine.id);
                 result.push(routine);
             }
         }

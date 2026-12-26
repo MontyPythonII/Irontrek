@@ -1,4 +1,4 @@
-import { planScheduleUpdate, ScheduleUpdatePlan, ScheduleUpdateSummary } from '../../domain/logic/ScheduleSync';
+import { AdoptedSyncIds, planScheduleUpdate, ScheduleUpdatePlan, ScheduleUpdateSummary, SyncContext } from '../../domain/logic/ScheduleSync';
 import { isFirstUpdate } from '../../domain/logic/SyncIdAlignment';
 import * as UnitConversion from '../../domain/logic/UnitConversion';
 import { Exercise, ExerciseSet } from '../../domain/model/Exercise';
@@ -54,18 +54,61 @@ export interface ScheduleImportOptions
     readonly linked? : boolean;
 }
 
+/*
+ * ScheduleUpdateOptions
+ * What the repository needs to know about a re-shared code beyond the schedule it decodes to. dated is false for codes that carry no start or end date, so the recipient's dates are kept.
+ */
+export interface ScheduleUpdateOptions
+{
+    readonly dated? : boolean;
+}
+
+/*
+ * ExerciseResult
+ * Everything completing an exercise in a workout stores: the logged session, the defaults the next session starts from, and, for a slot with alternatives, the position of the slot whose choice should be remembered (null to leave it alone).
+ */
+export interface ExerciseResult
+{
+    readonly entry : ProgressEntry;
+    readonly defaults : readonly ExerciseSet[];
+    readonly rememberSlot : number | null;
+}
+
 function placeholders(values : readonly unknown[]) : string
 {
     return values.map(() => '?').join(', ');
 }
 
+// An exercise in a code is identified by its sync id, or by its content when the code carries none, which is how such codes repeat one exercise across routines.
+function importKey(exercise : Exercise) : string
+{
+    return exercise.syncId.length > 0 ? exercise.syncId : `content:${JSON.stringify(exercise)}`;
+}
+
+function sameValues(sets : readonly ExerciseSet[]) : boolean
+{
+    return sets.every((set) => set.value === sets[0].value && set.weight === sets[0].weight);
+}
+
 interface SparklineRow
 {
     exerciseId : number;
+    dateKey : string;
     completedAt : number;
     weightUnit : string;
     maxWeight : number;
 }
+
+interface SummaryRow
+{
+    exerciseId : number;
+    sessionCount : number;
+    lastCompletedAt : number | null;
+    lastDateKey : string | null;
+}
+
+// Sessions run in the order of the days they belong to; the save time only orders sessions within a day, because a back-filled session is saved long after its date.
+const BY_SESSION_DATE : string = 'ORDER BY dateKey ASC, completedAt ASC';
 
 /*
  * WorkoutRepository
@@ -113,11 +156,40 @@ export class WorkoutRepository
     // Replaces only the per-set defaults after a workout and records the units they are expressed in.
     async updateExerciseDefaults(exerciseId : number, sets : readonly ExerciseSet[], weightUnit : WeightUnit, distanceUnit : DistanceUnit) : Promise<void>
     {
-        await this.db.write(EXERCISE_TABLES, async (sql) =>
+        await this.db.write(EXERCISE_TABLES, (sql) => this.updateExerciseDefaultsTx(sql, exerciseId, sets, weightUnit, distanceUnit));
+    }
+
+    // Stores a completed exercise in one transaction, so a failure part-way cannot leave a logged session that a retry would log a second time. Returns the id of the logged session.
+    recordExerciseResult(result : ExerciseResult) : Promise<number>
+    {
+        return this.db.write([...PROGRESS_TABLES, ...EXERCISE_TABLES, 'routine_exercises'], async (sql) =>
         {
-            await sql.run('UPDATE exercises SET weightUnit = ?, distanceUnit = ? WHERE id = ?', [weightUnit.storageKey, distanceUnit.storageKey, exerciseId]);
-            await sql.run('DELETE FROM exercise_sets WHERE exerciseId = ?', [exerciseId]);
-            await this.insertExerciseSets(sql, exerciseId, sets);
+            const entry = result.entry;
+            const progressId = await this.recordProgressTx(sql, entry);
+            await this.updateExerciseDefaultsTx(sql, entry.exerciseId, result.defaults, entry.weightUnit, entry.distanceUnit);
+            if (result.rememberSlot != null && entry.routineId != null)
+            {
+                await this.setPreferredOptionTx(sql, entry.routineId, result.rememberSlot, entry.exerciseId);
+            }
+            return progressId;
+        });
+    }
+
+    // Undoes recordExerciseResult in one transaction: the logged session goes and the exercise gets back the defaults it had before. The remembered alternative stays, since the user did choose it.
+    async revertExerciseResult(progressEntryId : number | null, original : Exercise) : Promise<void>
+    {
+        await this.db.write([...PROGRESS_TABLES, ...EXERCISE_TABLES], async (sql) =>
+        {
+            if (progressEntryId != null)
+            {
+                await sql.run('DELETE FROM exercise_progress WHERE id = ?', [progressEntryId]);
+            }
+            await sql.run(
+                'UPDATE exercises SET weightUnit = ?, distanceUnit = ?, uniformSets = ? WHERE id = ?',
+                [original.weightUnit.storageKey, original.distanceUnit.storageKey, toSqlBoolean(original.uniformSets), original.id]
+            );
+            await sql.run('DELETE FROM exercise_sets WHERE exerciseId = ?', [original.id]);
+            await this.insertExerciseSets(sql, original.id, original.sets);
         });
     }
 
@@ -179,13 +251,10 @@ export class WorkoutRepository
         await this.db.write(['routines'], (sql) => sql.run('DELETE FROM routines WHERE id = ?', [id]));
     }
 
-    // Remembers which option of a slot the user chose during a workout so the next session starts on it.
+    // Remembers which option of a slot the user chose during a workout so the next session starts on it. slotIndex is the slot's position in the routine as loaded.
     async setPreferredOption(routineId : number, slotIndex : number, exerciseId : number) : Promise<void>
     {
-        await this.db.write(['routine_exercises'], (sql) => sql.run(
-            'UPDATE routine_exercises SET preferred = CASE WHEN exerciseId = ? THEN 1 ELSE 0 END WHERE routineId = ? AND slotOrder = ?',
-            [exerciseId, routineId, slotIndex]
-        ));
+        await this.db.write(['routine_exercises'], (sql) => this.setPreferredOptionTx(sql, routineId, slotIndex, exerciseId));
     }
 
     // --- Schedules ---
@@ -264,17 +333,19 @@ export class WorkoutRepository
 
     // --- Workout sessions ---
 
-    loadSession(routineId : number, scheduleId : number | null, date : LocalDate) : Promise<string | null>
+    // A routine has one paused session per day, whichever schedule it was started under. That is how the dashboard offers "Resume" and how day outcomes are recorded, so a session started before the active schedule changed is still the one that resumes.
+    loadSession(routineId : number, date : LocalDate) : Promise<string | null>
     {
-        return this.db.read(async (sql) => (await this.findSession(sql, routineId, scheduleId, date.toString()))?.payload ?? null);
+        return this.db.read(async (sql) => (await this.findSession(sql, routineId, date.toString()))?.payload ?? null);
     }
 
+    // The schedule is stored with the session for reference; saving under another schedule takes the session over instead of starting a second one.
     async saveSession(routineId : number, scheduleId : number | null, date : LocalDate, payload : string) : Promise<void>
     {
         await this.db.write(['workout_sessions'], async (sql) =>
         {
             const key = date.toString();
-            const existing = await this.findSession(sql, routineId, scheduleId, key);
+            const existing = await this.findSession(sql, routineId, key);
             const now = this.clock();
             if (existing == null)
             {
@@ -282,21 +353,14 @@ export class WorkoutRepository
             }
             else
             {
-                await sql.run('UPDATE workout_sessions SET payload = ?, updatedAt = ? WHERE id = ?', [payload, now, existing.id]);
+                await sql.run('UPDATE workout_sessions SET scheduleId = ?, payload = ?, updatedAt = ? WHERE id = ?', [scheduleId, payload, now, existing.id]);
             }
         });
     }
 
-    async clearSession(routineId : number, scheduleId : number | null, date : LocalDate) : Promise<void>
+    async clearSession(routineId : number, date : LocalDate) : Promise<void>
     {
-        await this.db.write(['workout_sessions'], async (sql) =>
-        {
-            const existing = await this.findSession(sql, routineId, scheduleId, date.toString());
-            if (existing != null)
-            {
-                await sql.run('DELETE FROM workout_sessions WHERE id = ?', [existing.id]);
-            }
-        });
+        await this.db.write(['workout_sessions'], (sql) => sql.run('DELETE FROM workout_sessions WHERE routineId = ? AND dateKey = ?', [routineId, date.toString()]));
     }
 
     // Sessions from earlier days can never be resumed, so they are pruned on each app start.
@@ -344,7 +408,7 @@ export class WorkoutRepository
 
     observeProgressForExercise(exerciseId : number) : Observable<ProgressEntry[]>
     {
-        return this.db.observe(PROGRESS_TABLES, (sql) => this.loadProgress(sql, 'exerciseId = ?', [exerciseId], 'ORDER BY completedAt ASC'));
+        return this.db.observe(PROGRESS_TABLES, (sql) => this.loadProgress(sql, 'exerciseId = ?', [exerciseId], BY_SESSION_DATE));
     }
 
     observeProgressForDate(date : LocalDate) : Observable<ProgressEntry[]>
@@ -360,15 +424,20 @@ export class WorkoutRepository
     getLatestProgress(exerciseId : number) : Promise<ProgressEntry | null>
     {
         return this.db.read(async (sql) =>
-            (await this.loadProgress(sql, 'exerciseId = ?', [exerciseId], 'ORDER BY completedAt DESC LIMIT 1'))[0] ?? null);
+            (await this.loadProgress(sql, 'exerciseId = ?', [exerciseId], 'ORDER BY dateKey DESC, completedAt DESC LIMIT 1'))[0] ?? null);
     }
 
     observeProgressSummaries() : Observable<ReadonlyMap<number, ProgressSummary>>
     {
         return this.db.observe(PROGRESS_TABLES, async (sql) =>
         {
-            const rows = await sql.all<ProgressSummary>('SELECT exerciseId, COUNT(id) AS sessionCount, MAX(completedAt) AS lastCompletedAt FROM exercise_progress GROUP BY exerciseId');
-            return new Map(rows.map((row) => [row.exerciseId, { exerciseId: row.exerciseId, sessionCount: row.sessionCount, lastCompletedAt: row.lastCompletedAt }]));
+            const rows = await sql.all<SummaryRow>('SELECT exerciseId, COUNT(id) AS sessionCount, MAX(completedAt) AS lastCompletedAt, MAX(dateKey) AS lastDateKey FROM exercise_progress GROUP BY exerciseId');
+            return new Map(rows.map((row) => [row.exerciseId, {
+                exerciseId: row.exerciseId,
+                sessionCount: row.sessionCount,
+                lastCompletedAt: row.lastCompletedAt,
+                lastDate: LocalDate.tryParse(row.lastDateKey)
+            }]));
         });
     }
 
@@ -378,7 +447,7 @@ export class WorkoutRepository
         return this.db.observe([...PROGRESS_TABLES, 'exercises'], async (sql) =>
         {
             const rows = await sql.all<SparklineRow>(
-                'SELECT p.exerciseId AS exerciseId, p.id AS entryId, p.completedAt AS completedAt, p.weightUnit AS weightUnit, MAX(s.weight) AS maxWeight FROM exercise_progress p JOIN progress_sets s ON s.progressId = p.id WHERE s.skipped = 0 GROUP BY p.id ORDER BY p.exerciseId ASC, p.completedAt ASC'
+                'SELECT p.exerciseId AS exerciseId, p.id AS entryId, p.dateKey AS dateKey, p.completedAt AS completedAt, p.weightUnit AS weightUnit, MAX(s.weight) AS maxWeight FROM exercise_progress p JOIN progress_sets s ON s.progressId = p.id WHERE s.skipped = 0 GROUP BY p.id ORDER BY p.exerciseId ASC, p.dateKey ASC, p.completedAt ASC'
             );
             const units = await sql.all<{ id : number; weightUnit : string }>('SELECT id, weightUnit FROM exercises');
             const unitByExercise = new Map(units.map((row) => [row.id, WeightUnit.fromKey(row.weightUnit)]));
@@ -387,7 +456,7 @@ export class WorkoutRepository
             {
                 const target = unitByExercise.get(exerciseId) ?? WeightUnit.LBS;
                 result.set(exerciseId, [...points]
-                    .sort((a, b) => a.completedAt - b.completedAt)
+                    .sort((a, b) => a.dateKey === b.dateKey ? a.completedAt - b.completedAt : (a.dateKey < b.dateKey ? -1 : 1))
                     .map((row) => ({ completedAt: row.completedAt, maxWeight: UnitConversion.convertWeight(row.maxWeight, WeightUnit.fromKey(row.weightUnit), target) })));
             }
             return result;
@@ -409,9 +478,31 @@ export class WorkoutRepository
         await this.db.write(PROGRESS_TABLES, (sql) => sql.run('DELETE FROM exercise_progress WHERE exerciseId = ?', [exerciseId]));
     }
 
+    // The routine's outcome for the day follows what is still logged for it. With nothing left the outcome goes too, otherwise an accidental workout could never be taken out of the calendar; with something left a routine that counted as completed is now only partly done.
     async deleteProgressEntry(entryId : number) : Promise<void>
     {
-        await this.db.write(PROGRESS_TABLES, (sql) => sql.run('DELETE FROM exercise_progress WHERE id = ?', [entryId]));
+        await this.db.write([...PROGRESS_TABLES, 'workout_completions'], async (sql) =>
+        {
+            const entry = await sql.first<{ dateKey : string; routineId : number | null }>('SELECT dateKey, routineId FROM exercise_progress WHERE id = ?', [entryId]);
+            await sql.run('DELETE FROM exercise_progress WHERE id = ?', [entryId]);
+            if (entry?.routineId == null)
+            {
+                return;
+            }
+            const day = [entry.dateKey, entry.routineId];
+            const remaining = await sql.first<{ total : number }>('SELECT COUNT(id) AS total FROM exercise_progress WHERE dateKey = ? AND routineId = ?', day);
+            if ((remaining?.total ?? 0) === 0)
+            {
+                await sql.run('DELETE FROM workout_completions WHERE dateKey = ? AND routineId = ?', day);
+            }
+            else
+            {
+                await sql.run(
+                    'UPDATE workout_completions SET status = ? WHERE dateKey = ? AND routineId = ? AND status = ?',
+                    [CompletionStatus.PARTIAL.storageKey, ...day, CompletionStatus.COMPLETED.storageKey]
+                );
+            }
+        });
     }
 
     async clearAllProgress() : Promise<void>
@@ -471,7 +562,7 @@ export class WorkoutRepository
     }
 
     // Merges a re-shared schedule into the chosen copy in one transaction (see ScheduleSync for the rules) and remembers it as the new base for the next update.
-    updateSharedSchedule(scheduleId : number, incoming : Schedule) : Promise<ScheduleUpdateSummary>
+    updateSharedSchedule(scheduleId : number, incoming : Schedule, options : ScheduleUpdateOptions = {}) : Promise<ScheduleUpdateSummary>
     {
         return this.db.write(SCHEDULE_TABLES, async (sql) =>
         {
@@ -481,17 +572,11 @@ export class WorkoutRepository
                 throw new Error('Schedule not found');
             }
             const base = await this.loadSyncBase(sql, scheduleId);
-            const context = {
-                exercises: await this.loadExercises(sql, '1', []),
-                routines: await this.loadRoutines(sql, '1', []),
-                trainedExerciseIds: new Set(await this.selectIds(sql, 'SELECT DISTINCT exerciseId AS id FROM exercise_progress'))
-            };
+            const otherCopies = incoming.syncId.length === 0 ? [] : await this.loadSchedules(sql, 'syncId = ? AND id != ?', [incoming.syncId, scheduleId]);
+            const context = await this.loadSyncContextTx(sql, local, otherCopies, options.dated ?? true);
             const plan = planScheduleUpdate(local, incoming, base, context);
             await this.applyUpdatePlanTx(sql, plan);
-            if (plan.summary.newlyLinked)
-            {
-                await this.releaseAdoptedSyncIdsTx(sql, scheduleId);
-            }
+            await this.releaseSyncIdsTx(sql, scheduleId, plan.adopted, otherCopies.map((copy) => copy.id));
             await this.storeSyncBaseTx(sql, scheduleId, plan.received);
             return plan.summary;
         });
@@ -577,7 +662,9 @@ export class WorkoutRepository
             for (const completion of completions)
             {
                 const routineId = completion.routineId == null ? null : (routineIds.get(completion.routineId) ?? null);
-                await this.recordCompletionTx(sql, completion.date, null, routineId, completion.routineName, completion.status);
+                // A backup that predates the field carries no time, in which case the restore time is the best there is.
+                const completedAt = completion.completedAt > 0 ? completion.completedAt : undefined;
+                await this.recordCompletionTx(sql, completion.date, null, routineId, completion.routineName, completion.status, completedAt);
             }
             for (const entry of progress)
             {
@@ -638,6 +725,32 @@ export class WorkoutRepository
             const set = sets[index];
             await sql.run('INSERT INTO exercise_sets (exerciseId, setNumber, value, weight, note) VALUES (?, ?, ?, ?, ?)', [exerciseId, index, set.value, set.weight, set.note]);
         }
+    }
+
+    // Sets that no longer share one value and weight end "same values for all sets"; left on, summaries and the editor would describe every set by the first and saving the editor would flatten them.
+    private async updateExerciseDefaultsTx(sql : SqlExecutor, exerciseId : number, sets : readonly ExerciseSet[], weightUnit : WeightUnit, distanceUnit : DistanceUnit) : Promise<void>
+    {
+        const keepUniform = sameValues(sets) ? '' : ', uniformSets = 0';
+        await sql.run(`UPDATE exercises SET weightUnit = ?, distanceUnit = ?${keepUniform} WHERE id = ?`, [weightUnit.storageKey, distanceUnit.storageKey, exerciseId]);
+        await sql.run('DELETE FROM exercise_sets WHERE exerciseId = ?', [exerciseId]);
+        await this.insertExerciseSets(sql, exerciseId, sets);
+    }
+
+    // Stored slot numbers keep gaps where a deleted exercise's slot used to be, while a loaded routine numbers its slots without gaps, so the position is resolved against the slots that still exist. The slot must actually hold the exercise; anything else would reset another slot's choice.
+    private async setPreferredOptionTx(sql : SqlExecutor, routineId : number, slotIndex : number, exerciseId : number) : Promise<void>
+    {
+        const slots = await sql.all<{ slotOrder : number }>('SELECT DISTINCT slotOrder FROM routine_exercises WHERE routineId = ? ORDER BY slotOrder ASC', [routineId]);
+        const holding = await sql.all<{ slotOrder : number }>('SELECT slotOrder FROM routine_exercises WHERE routineId = ? AND exerciseId = ? ORDER BY slotOrder ASC', [routineId, exerciseId]);
+        const expected = slots[slotIndex]?.slotOrder;
+        const slotOrder = holding.some((row) => row.slotOrder === expected) ? expected : holding[0]?.slotOrder;
+        if (slotOrder == null)
+        {
+            return;
+        }
+        await sql.run(
+            'UPDATE routine_exercises SET preferred = CASE WHEN exerciseId = ? THEN 1 ELSE 0 END WHERE routineId = ? AND slotOrder = ?',
+            [exerciseId, routineId, slotOrder]
+        );
     }
 
     private async saveRoutineTx(sql : SqlExecutor, routine : Routine) : Promise<number>
@@ -742,24 +855,28 @@ export class WorkoutRepository
         return id;
     }
 
-    // exerciseIds maps sync ids already stored by this import to their rows; an unlinked import drops the sender's sync ids so storage assigns fresh ones.
+    // exerciseIds maps the exercises already stored by this import (see importKey) to their rows, so an exercise used by several routines becomes one row, as it is on the sender's phone. An unlinked import drops the sender's sync ids so storage assigns fresh ones.
     private async importRoutineTx(sql : SqlExecutor, routine : Routine, exerciseIds : Map<string, number>, linked : boolean) : Promise<number>
     {
         const slots : RoutineSlot[] = [];
+        const usedHere = new Set<number>();
         for (const slot of routine.slots)
         {
             const stored : Exercise[] = [];
             for (const option of slot.options)
             {
-                let id = option.syncId.length > 0 ? exerciseIds.get(option.syncId) : undefined;
-                if (id == null)
+                const key = importKey(option);
+                let id = exerciseIds.get(key);
+                // Two identical exercises without ids inside one routine are kept apart: nothing says they are the same exercise, and a routine holds an exercise once.
+                if (id == null || (option.syncId.length === 0 && usedHere.has(id)))
                 {
                     id = await this.saveExerciseTx(sql, option.copy({ id: 0, syncId: linked ? option.syncId : '' }));
-                    if (option.syncId.length > 0)
+                    if (!exerciseIds.has(key))
                     {
-                        exerciseIds.set(option.syncId, id);
+                        exerciseIds.set(key, id);
                     }
                 }
+                usedHere.add(id);
                 stored.push(option.copy({ id }));
             }
             slots.push(new RoutineSlot(stored, slot.safePreferredIndex));
@@ -843,14 +960,53 @@ export class WorkoutRepository
         return row?.syncBase == null ? null : scheduleFromText(row.syncBase, LocalDate.now(this.clock));
     }
 
-    // A link belongs to one copy. Once this copy has taken the sender's sync ids, any other schedule, routine or exercise still carrying one of them gets a fresh id, so a later update can only land here.
-    private async releaseAdoptedSyncIdsTx(sql : SqlExecutor, scheduleId : number) : Promise<void>
+    // What the merge may look at besides the copy being updated. Rows that belong only to another copy of the same shared plan are left out: updating the copy the user picked must neither rewrite that other copy nor end up sharing its rows.
+    private async loadSyncContextTx(sql : SqlExecutor, local : Schedule, otherCopies : readonly Schedule[], dated : boolean) : Promise<SyncContext>
     {
-        const routinesInSchedule = 'SELECT routineId FROM schedule_routines WHERE scheduleId = ?';
-        const exercisesInSchedule = `SELECT exerciseId FROM routine_exercises WHERE routineId IN (${routinesInSchedule})`;
-        await sql.run(`UPDATE schedules SET syncId = ${NEW_SYNC_ID_SQL}, syncBase = NULL WHERE id != ? AND syncId = (SELECT syncId FROM schedules WHERE id = ?)`, [scheduleId, scheduleId]);
-        await sql.run(`UPDATE routines SET syncId = ${NEW_SYNC_ID_SQL} WHERE id NOT IN (${routinesInSchedule}) AND syncId IN (SELECT syncId FROM routines WHERE id IN (${routinesInSchedule}))`, [scheduleId, scheduleId]);
-        await sql.run(`UPDATE exercises SET syncId = ${NEW_SYNC_ID_SQL} WHERE id NOT IN (${exercisesInSchedule}) AND syncId IN (SELECT syncId FROM exercises WHERE id IN (${exercisesInSchedule}))`, [scheduleId, scheduleId]);
+        const ownRoutines = local.allRoutines;
+        const ownRoutineIds = new Set(ownRoutines.map((routine) => routine.id));
+        const ownExerciseIds = new Set(ownRoutines.flatMap((routine) => routine.allExercises).map((exercise) => exercise.id));
+        const foreignRoutines = otherCopies.flatMap((copy) => copy.allRoutines).filter((routine) => !ownRoutineIds.has(routine.id));
+        const foreignRoutineIds = new Set(foreignRoutines.map((routine) => routine.id));
+        const foreignExerciseIds = new Set(foreignRoutines.flatMap((routine) => routine.allExercises).map((exercise) => exercise.id).filter((id) => !ownExerciseIds.has(id)));
+        return {
+            exercises: (await this.loadExercises(sql, '1', [])).filter((exercise) => !foreignExerciseIds.has(exercise.id)),
+            routines: (await this.loadRoutines(sql, '1', [])).filter((routine) => !foreignRoutineIds.has(routine.id)),
+            trainedExerciseIds: new Set(await this.selectIds(sql, 'SELECT DISTINCT exerciseId AS id FROM exercise_progress')),
+            keepLocalDates: !dated
+        };
+    }
+
+    // A link belongs to one copy. The sync ids this copy adopted in the update are taken away from any other row still carrying them, and when the link itself moved here, the copies it moved away from lose it together with every id they share with this copy, so a later update can only land here. Other plans from the same sender keep their ids: they are separate rows that update on their own.
+    private async releaseSyncIdsTx(sql : SqlExecutor, scheduleId : number, adopted : AdoptedSyncIds, otherCopyIds : readonly number[]) : Promise<void>
+    {
+        const routinesHere = 'SELECT routineId FROM schedule_routines WHERE scheduleId = ?';
+        const exercisesHere = `SELECT exerciseId FROM routine_exercises WHERE routineId IN (${routinesHere})`;
+        const routineIds = [...adopted.routines];
+        const exerciseIds = [...adopted.exercises];
+        if (routineIds.length > 0)
+        {
+            await sql.run(`UPDATE routines SET syncId = ${NEW_SYNC_ID_SQL} WHERE id NOT IN (${routinesHere}) AND syncId IN (${placeholders(routineIds)})`, [scheduleId, ...routineIds]);
+        }
+        if (exerciseIds.length > 0)
+        {
+            await sql.run(`UPDATE exercises SET syncId = ${NEW_SYNC_ID_SQL} WHERE id NOT IN (${exercisesHere}) AND syncId IN (${placeholders(exerciseIds)})`, [scheduleId, ...exerciseIds]);
+        }
+        if (!adopted.schedule || otherCopyIds.length === 0)
+        {
+            return;
+        }
+        const routinesThere = `SELECT routineId FROM schedule_routines WHERE scheduleId IN (${placeholders(otherCopyIds)})`;
+        const exercisesThere = `SELECT exerciseId FROM routine_exercises WHERE routineId IN (${routinesThere})`;
+        await sql.run(`UPDATE schedules SET syncId = ${NEW_SYNC_ID_SQL}, syncBase = NULL WHERE id IN (${placeholders(otherCopyIds)})`, [...otherCopyIds]);
+        await sql.run(
+            `UPDATE routines SET syncId = ${NEW_SYNC_ID_SQL} WHERE id IN (${routinesThere}) AND id NOT IN (${routinesHere}) AND syncId IN (SELECT syncId FROM routines WHERE id IN (${routinesHere}))`,
+            [...otherCopyIds, scheduleId, scheduleId]
+        );
+        await sql.run(
+            `UPDATE exercises SET syncId = ${NEW_SYNC_ID_SQL} WHERE id IN (${exercisesThere}) AND id NOT IN (${exercisesHere}) AND syncId IN (SELECT syncId FROM exercises WHERE id IN (${exercisesHere}))`,
+            [...otherCopyIds, scheduleId, scheduleId]
+        );
     }
 
     // New items are stored first so the routines and days that reference them, matched by object identity, can be given their new ids.
@@ -961,13 +1117,10 @@ export class WorkoutRepository
         return rows.map((row) => progressToDomain(row, setsByEntry.get(row.id) ?? [], today));
     }
 
-    private findSession(sql : SqlExecutor, routineId : number, scheduleId : number | null, dateKey : string) : Promise<SessionRow | null>
+    // Databases written before sessions stopped being per schedule can hold several rows for one routine and day; the one touched last is the workout the user was in.
+    private findSession(sql : SqlExecutor, routineId : number, dateKey : string) : Promise<SessionRow | null>
     {
-        // scheduleId may be null for an unscheduled workout, so the match treats NULL as a value.
-        return sql.first<SessionRow>(
-            'SELECT * FROM workout_sessions WHERE routineId = ? AND dateKey = ? AND ((? IS NULL AND scheduleId IS NULL) OR scheduleId = ?) LIMIT 1',
-            [routineId, dateKey, scheduleId, scheduleId]
-        );
+        return sql.first<SessionRow>('SELECT * FROM workout_sessions WHERE routineId = ? AND dateKey = ? ORDER BY updatedAt DESC, id DESC LIMIT 1', [routineId, dateKey]);
     }
 
     private async selectIds(sql : SqlExecutor, query : string, params : SqlParams = []) : Promise<number[]>

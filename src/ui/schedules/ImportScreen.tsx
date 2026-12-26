@@ -42,12 +42,20 @@ export function ImportScreen() : React.JSX.Element
         }
     }, [scanned, viewModel, navigation]);
 
+    // Reading the clipboard can be refused by the system (iOS asks every time), which must not surface as an unhandled rejection.
     const paste = async () : Promise<void> =>
     {
-        const text = await Clipboard.getStringAsync();
-        if (text.length > 0)
+        try
         {
-            viewModel.setCode(text.trim());
+            const text = await Clipboard.getStringAsync();
+            if (text.length > 0)
+            {
+                viewModel.setCode(text.trim());
+            }
+        }
+        catch (error)
+        {
+            console.warn('Reading the clipboard failed', error);
         }
     };
 
@@ -81,6 +89,7 @@ export function ImportScreen() : React.JSX.Element
                         onChangeText={(text) => viewModel.setCode(text)}
                         multiline
                         numberOfLines={4}
+                        editable={!state.importing}
                         error={state.error != null}
                         style={[styles.codeField, { fontFamily: MONOSPACE }]}
                         testID="shareCodeInput"
@@ -88,9 +97,9 @@ export function ImportScreen() : React.JSX.Element
                     {state.error != null ? <HelperText type="error" visible testID="importError">{state.error}</HelperText> : null}
                 </View>
                 <ChipRow>
-                    <Button mode="contained" icon={AppIcons.qrScanner} onPress={() => navigation.navigate('Scan')} testID="scanButton">Scan QR</Button>
-                    <Button mode="outlined" icon={AppIcons.paste} onPress={() => void paste()} testID="pasteButton">Paste</Button>
-                    <Button mode="outlined" icon={AppIcons.fileOpen} onPress={() => void openFile()} testID="openFileButton">Open file</Button>
+                    <Button mode="contained" icon={AppIcons.qrScanner} onPress={() => navigation.navigate('Scan')} disabled={state.importing} testID="scanButton">Scan QR</Button>
+                    <Button mode="outlined" icon={AppIcons.paste} onPress={() => void paste()} disabled={state.importing} testID="pasteButton">Paste</Button>
+                    <Button mode="outlined" icon={AppIcons.fileOpen} onPress={() => void openFile()} disabled={state.importing} testID="openFileButton">Open file</Button>
                 </ChipRow>
                 {state.payload != null ? (
                     <>
@@ -104,6 +113,7 @@ export function ImportScreen() : React.JSX.Element
                         </Button>
                     </>
                 ) : null}
+                {state.importError != null ? <Text variant="bodyMedium" style={{ color: theme.colors.error }} testID="importFailure">{state.importError}</Text> : null}
                 {state.importedMessage != null ? (
                     <>
                         <Text variant="bodyMedium" style={{ color: theme.colors.primary }} testID="importedMessage">{state.importedMessage}</Text>

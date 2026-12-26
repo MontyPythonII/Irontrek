@@ -1,6 +1,7 @@
 import { Exercise, ExerciseSet } from '../../../domain/model/Exercise';
 import { LocalDate } from '../../../domain/model/LocalDate';
 import { Routine, RoutineSlot } from '../../../domain/model/Routine';
+import { Schedule } from '../../../domain/model/Schedule';
 import { CompletionStatus, DistanceUnit, ExerciseMetric, WeightUnit } from '../../../domain/model/Units';
 import { createTestEnvironment, flush, TestEnvironment } from '../../../testSupport/TestDatabase';
 import { FakeCues, FakeNotifier, FakeTimerHost } from '../../../testSupport/WorkoutFakes';
@@ -357,7 +358,7 @@ describe('ActiveWorkoutController finishing', () =>
         controller.beginExercise(0);
         controller.completeSet(0, 0);
         await controller.whenIdle();
-        expect(await env.repository.loadSession(routine.id, null, today)).not.toBeNull();
+        expect(await env.repository.loadSession(routine.id, today)).not.toBeNull();
         await controller.finishWorkout();
         const state = controller.current;
         expect(state.finished).toBe(true);
@@ -365,7 +366,7 @@ describe('ActiveWorkoutController finishing', () =>
         expect(state.slots.map((slot) => slot.active.status)).toEqual(['COMPLETED', 'SKIPPED']);
         const completions = await env.repository.getCompletionsForDate(today);
         expect(completions.map((completion) => completion.status)).toEqual([CompletionStatus.PARTIAL]);
-        expect(await env.repository.loadSession(routine.id, null, today)).toBeNull();
+        expect(await env.repository.loadSession(routine.id, today)).toBeNull();
         expect(notifier.stopped).toBe(true);
         expect(timerHost.wakeAt).toBeNull();
     });
@@ -402,6 +403,232 @@ describe('ActiveWorkoutController resume', () =>
         expect(slots[1].active.sets[0].valueText).toBe('11');
         expect(slots[1].active.sets[0].completed).toBe(true);
         expect(second.current.resolvedCount).toBe(1);
+    });
+});
+
+describe('ActiveWorkoutController audit fixes', () =>
+{
+    async function timedController(sets : number, seconds : number, restSeconds : number, ...alternatives : string[]) : Promise<ActiveWorkoutController>
+    {
+        const options : Exercise[] = [];
+        for (const name of ['Plank', ...alternatives])
+        {
+            options.push(await persistExercise(Exercise.uniform({ name, sets, value: seconds, weight: 0, metric: ExerciseMetric.TIME, restSeconds })));
+        }
+        return open((await persistRoutine('Core', [new RoutineSlot(options)])).id);
+    }
+
+    // Makes every statement that starts with the given SQL fail the way a full disk would.
+    function failStatements(prefix : string) : jest.SpyInstance
+    {
+        const run = env.executor.run.bind(env.executor);
+        return jest.spyOn(env.executor, 'run').mockImplementation((sql, params) => sql.startsWith(prefix) ? Promise.reject(new Error('disk full')) : run(sql, params));
+    }
+
+    beforeEach(() =>
+    {
+        jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    });
+
+    afterEach(() =>
+    {
+        jest.restoreAllMocks();
+    });
+
+    // W1: only the chosen option is ticked, so a countdown left on the other one kept a stale deadline and completed its set on the way back.
+    it('stops a countdown when its exercise is swapped for an alternative', async () =>
+    {
+        const controller = await timedController(2, 30, 0, 'Hollow hold');
+        controller.beginExercise(0);
+        controller.startCountdown(0, 0);
+        await advance(13_000);
+        controller.selectOption(0, 1);
+        expect(controller.current.slots[0].active.exercise.name).toBe('Hollow hold');
+        expect(timerHost.wakeAt).toBeNull();
+        await advance(60_000);
+        controller.selectOption(0, 0);
+        await advance(1000);
+        const set = controller.current.slots[0].active.sets[0];
+        expect(set).toMatchObject({ completed: false, running: false, remainingSeconds: 20 });
+        expect(controller.current.rest).toBeNull();
+    });
+
+    // W2: the rest kept running under the next set, finished in the middle of it with its own alert, and owned the notification meanwhile.
+    it('ends the rest when the next timed set starts', async () =>
+    {
+        const controller = await timedController(2, 30, 20);
+        controller.completeSet(0, 0);
+        expect(controller.current.rest?.targetSeconds).toBe(20);
+        controller.startCountdown(0, 1);
+        expect(controller.current.rest).toBeNull();
+        expect(notifier.last).toMatchObject({ title: 'Plank', body: 'Get ready', showSkip: false });
+        notifier.visible = false;
+        await advance(33_000);
+        expect(controller.current.slots[0].active.sets[1].completed).toBe(true);
+        expect(notifier.alerts.map((alert) => alert.title)).toEqual(['Set complete']);
+    });
+
+    // W2: the tick used the rest from its snapshot, so an expired one cleared the rest the finishing set had just started.
+    it('keeps the rest a finishing timed set starts when an older rest runs out in the same tick', async () =>
+    {
+        const controller = await timedController(3, 27, 30);
+        controller.startCountdown(0, 0);
+        controller.startRest(0);
+        await advance(30_000);
+        expect(controller.current.slots[0].active.sets[0].completed).toBe(true);
+        expect(controller.current.rest).toMatchObject({ slotIndex: 0, targetSeconds: 30, endTimeMillis: START + 60_000 });
+    });
+
+    // W3: the session, the new defaults and the remembered choice are saved together or not at all.
+    it('leaves an exercise open with nothing half-saved when completing it fails, and saves it once on retry', async () =>
+    {
+        const routine = await liftRoutine();
+        const controller = await open(routine.id);
+        controller.beginExercise(0);
+        controller.completeSet(0, 0);
+        controller.completeSet(0, 1);
+        const failing = failStatements('INSERT INTO exercise_sets');
+        await controller.finalizeExercise(0);
+        expect(controller.current.slots[0].active.status).toBe('ACTIVE');
+        expect(controller.current.error).toBe('This exercise could not be saved. Try again.');
+        expect(await env.repository.getAllProgress()).toHaveLength(0);
+
+        failing.mockRestore();
+        controller.dismissError();
+        expect(controller.current.error).toBeNull();
+        await controller.finalizeExercise(0);
+        expect(controller.current.slots[0].active.status).toBe('COMPLETED');
+        expect(await env.repository.getAllProgress()).toHaveLength(1);
+    });
+
+    // W4: "Finish" used to skip an exercise whose "Complete exercise" was still being saved and record the day from its unfinished state.
+    it('waits for exercises that are still being saved before finishing the workout', async () =>
+    {
+        const routine = await liftRoutine();
+        const controller = await open(routine.id);
+        controller.beginExercise(0);
+        controller.completeSet(0, 0);
+        controller.completeSet(0, 1);
+        controller.beginExercise(1);
+        [0, 1, 2].forEach((setIndex) => controller.completeSet(1, setIndex));
+        const saving = [controller.finalizeExercise(0), controller.finalizeExercise(1)];
+        const finishing = controller.finishWorkout();
+        expect(controller.current.finishing).toBe(true);
+        await Promise.all([...saving, finishing]);
+        expect(controller.current).toMatchObject({ finishing: false, finished: true });
+        expect((await env.repository.getCompletionsForDate(today)).map((completion) => completion.status)).toEqual([CompletionStatus.COMPLETED]);
+        expect(await env.repository.getAllProgress()).toHaveLength(2);
+    });
+
+    it('finishes once when Finish is pressed twice', async () =>
+    {
+        const routine = await liftRoutine();
+        const controller = await open(routine.id);
+        controller.beginExercise(0);
+        controller.completeSet(0, 0);
+        controller.completeSet(0, 1);
+        await Promise.all([controller.finishWorkout(), controller.finishWorkout()]);
+        expect(controller.current.finished).toBe(true);
+        expect((await env.repository.getCompletionsForDate(today)).map((completion) => completion.status)).toEqual([CompletionStatus.PARTIAL]);
+        expect(await env.repository.getAllProgress()).toHaveLength(1);
+    });
+
+    it('keeps the workout open and says so when finishing cannot be saved', async () =>
+    {
+        const routine = await liftRoutine();
+        const controller = await open(routine.id);
+        controller.beginExercise(0);
+        controller.completeSet(0, 0);
+        const failing = failStatements('INSERT INTO workout_completions');
+        await controller.finishWorkout();
+        expect(controller.current).toMatchObject({ finished: false, finishing: false, error: 'The workout could not be saved. Try again.' });
+        expect(await env.repository.loadSession(routine.id, today)).not.toBeNull();
+        expect(notifier.stopped).toBe(false);
+
+        failing.mockRestore();
+        await controller.finishWorkout();
+        expect(controller.current).toMatchObject({ finished: true, error: null });
+        expect(await env.repository.loadSession(routine.id, today)).toBeNull();
+    });
+
+    it('puts a reopened exercise back to completed when its session could not be removed', async () =>
+    {
+        const routine = await liftRoutine();
+        const controller = await open(routine.id);
+        controller.completeSet(0, 0);
+        controller.completeSet(0, 1);
+        await controller.finalizeExercise(0);
+        const progressEntryId = controller.current.slots[0].active.progressEntryId;
+        failStatements('DELETE FROM exercise_progress');
+        controller.reopenExercise(0);
+        await flush();
+        expect(controller.current.slots[0].active).toMatchObject({ status: 'COMPLETED', progressEntryId });
+        expect(controller.current.error).toBe('This exercise could not be reopened. Try again.');
+        expect(await env.repository.getAllProgress()).toHaveLength(1);
+    });
+
+    // W5: a rest counted on, and alerted, after the exercise it belonged to was over.
+    it('ends the rest with the exercise it belongs to', async () =>
+    {
+        const controller = await open((await liftRoutine()).id);
+        controller.beginExercise(0);
+        controller.completeSet(0, 0);
+        expect(controller.current.rest?.slotIndex).toBe(0);
+        controller.skipExercise(1);
+        expect(controller.current.rest?.slotIndex).toBe(0);
+        controller.skipExercise(0);
+        expect(controller.current.rest).toBeNull();
+        expect(timerHost.wakeAt).toBeNull();
+
+        controller.undoSkip(0);
+        controller.beginExercise(0);
+        controller.startRest(0);
+        controller.skipSet(0, 1);
+        await controller.finalizeExercise(0);
+        expect(controller.current.slots[0].active.status).toBe('COMPLETED');
+        expect(controller.current.rest).toBeNull();
+    });
+
+    // W7: each action only applies from the status its button is shown in.
+    it('ignores Start, Skip and Undo that arrive in the wrong state', async () =>
+    {
+        const routine = await liftRoutine();
+        const controller = await open(routine.id);
+        controller.undoSkip(0);
+        expect(controller.current.slots[0].active.status).toBe('PENDING');
+        controller.completeSet(0, 0);
+        controller.completeSet(0, 1);
+        await controller.finalizeExercise(0);
+        const done = controller.current.slots[0].active;
+        controller.beginExercise(0);
+        controller.undoSkip(0);
+        controller.skipExercise(0);
+        expect(controller.current.slots[0].active).toBe(done);
+        expect(await env.repository.getAllProgress()).toHaveLength(1);
+
+        // Skip pressed while "Complete exercise" is still being saved must not discard what is being logged.
+        controller.beginExercise(1);
+        [0, 1, 2].forEach((setIndex) => controller.completeSet(1, setIndex));
+        const saving = controller.finalizeExercise(1);
+        controller.skipExercise(1);
+        await saving;
+        expect(controller.current.slots[1].active.status).toBe('COMPLETED');
+    });
+
+    // D4 seen from the workout: a session paused under one schedule resumes after another became active.
+    it('resumes the paused workout whichever schedule it is opened under', async () =>
+    {
+        const routine = await liftRoutine();
+        const first = await open(routine.id, null);
+        first.beginExercise(0);
+        first.completeSet(0, 0);
+        await first.whenIdle();
+        first.dispose();
+        const scheduleId = await env.repository.saveSchedule(new Schedule({ name: 'New plan', startDate: today, days: [[routine], [], [], [], [], [], []] }));
+        const second = await open(routine.id, scheduleId);
+        expect(second.current.slots[0].active).toMatchObject({ status: 'ACTIVE', completedSetCount: 1 });
+        await second.finishWorkout();
+        expect(await env.executor.all('SELECT * FROM workout_sessions')).toHaveLength(0);
     });
 });
 
@@ -467,6 +694,20 @@ describe('SessionCodec', () =>
         expect(restore(payload, pullUps).active.progressEntryId).toBeNull();
         expect(restore(payload, pullUps.copy({ id: 99 })).active.status).toBe('PENDING');
         expect(restore('not json', pullUps).active.status).toBe('PENDING');
+    });
+
+    // W6: the saved choice is a position. After the slot's options were edited it pointed at whatever sat there now, an option the user never chose.
+    it('keeps the slot\'s own default when the saved choice no longer names the same exercise', () =>
+    {
+        const chosen = entry(pulldown).copy({ status: 'ACTIVE' });
+        const payload = SessionCodec.encode(5, [new SlotState([pullUps, pulldown], 1, new Map([[1, chosen]]))]);
+        const rows = Exercise.uniform({ name: 'Rows', sets: 2, value: 10, weight: 60 }).copy({ id: 12 });
+        const edited = restore(payload, pullUps, [pullUps, rows]);
+        expect(edited.selectedIndex).toBe(0);
+        expect(edited.active.exercise.name).toBe('Pull-ups');
+        expect(edited.active.status).toBe('PENDING');
+        // Unchanged options still restore the choice.
+        expect(restore(payload, pullUps, [pullUps, pulldown]).selectedIndex).toBe(1);
     });
 
     it('reads payloads written by the original app', () =>

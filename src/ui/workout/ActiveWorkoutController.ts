@@ -3,10 +3,11 @@ import { parseDoubleOrNull, roundToInt } from '../../domain/logic/NumberFormat';
 import * as PostWorkoutDefaults from '../../domain/logic/PostWorkoutDefaults';
 import * as UnitConversion from '../../domain/logic/UnitConversion';
 import { Exercise, ExerciseSet } from '../../domain/model/Exercise';
+import { LocalDate } from '../../domain/model/LocalDate';
 import { ProgressEntry } from '../../domain/model/Tracking';
 import { CompletionStatus, ExerciseMetric } from '../../domain/model/Units';
 import { Observable, Unsubscribe, ValueSubject } from '../../data/Observable';
-import { WorkoutRepository } from '../../data/repository/WorkoutRepository';
+import { ExerciseResult, WorkoutRepository } from '../../data/repository/WorkoutRepository';
 import { SettingsRepository, UserSettings } from '../../data/settings/SettingsRepository';
 import { CueKind, ExerciseState, SessionCodec, SetState, SlotState, WorkoutUiState } from './WorkoutModels';
 import { TimerNotification, WorkoutCuesPort, WorkoutNotifierPort, WorkoutTimerHost } from './WorkoutPorts';
@@ -44,7 +45,7 @@ export class ActiveWorkoutController
     private sessionLoaded : boolean = false;
     private sessionCleared : boolean = false;
     private disposed : boolean = false;
-    private readonly finalizing : Set<number> = new Set();
+    private readonly completions : Map<number, Promise<void>> = new Map();
     readonly ready : Promise<void>;
 
     constructor(private readonly deps : WorkoutDependencies, private readonly routineId : number, private readonly scheduleId : number | null)
@@ -108,7 +109,7 @@ export class ActiveWorkoutController
             const preferred = slot.safePreferredIndex;
             return new SlotState(slot.options, preferred, new Map([[preferred, this.buildEntry(slot.options[preferred])]]));
         });
-        const payload = await this.deps.repository.loadSession(this.routineId, this.scheduleId, date);
+        const payload = await this.deps.repository.loadSession(this.routineId, date);
         if (payload != null)
         {
             slots = SessionCodec.apply(payload, slots, (exercise) => this.buildEntry(exercise));
@@ -312,30 +313,49 @@ export class ActiveWorkoutController
 
     selectOption(slotIndex : number, optionIndex : number) : void
     {
-        this.updateSlot(slotIndex, (slot) =>
+        const slot = this.subject.value.slots[slotIndex];
+        if (slot == null || !slot.canSwitch || optionIndex < 0 || optionIndex >= slot.options.length || optionIndex === slot.selectedIndex)
         {
-            if (!slot.canSwitch || optionIndex < 0 || optionIndex >= slot.options.length)
-            {
-                return slot;
-            }
-            const withEntry = slot.entries.has(optionIndex) ? slot : slot.withEntry(optionIndex, this.buildEntry(slot.options[optionIndex]));
+            return;
+        }
+        // Only the chosen option is ticked. A countdown left running on the one being put away would sit there with a stale deadline and complete its set the moment the user switched back.
+        this.cancelCountdownsIn(slotIndex);
+        this.clearRestFor(slotIndex);
+        this.updateSlot(slotIndex, (current) =>
+        {
+            const withEntry = current.entries.has(optionIndex) ? current : current.withEntry(optionIndex, this.buildEntry(current.options[optionIndex]));
             return withEntry.copy({ selectedIndex: optionIndex });
         });
     }
 
+    // Each of these acts only from the status its button is shown in, so a repeated or late tap cannot reopen a logged exercise or discard one that is being saved.
     beginExercise(slotIndex : number) : void
     {
+        if (this.activeEntry(slotIndex)?.status !== 'PENDING')
+        {
+            return;
+        }
         this.updateEntry(slotIndex, (entry) => entry.copy({ status: 'ACTIVE' }));
     }
 
     skipExercise(slotIndex : number) : void
     {
+        const status = this.activeEntry(slotIndex)?.status;
+        if ((status !== 'PENDING' && status !== 'ACTIVE') || this.completions.has(slotIndex))
+        {
+            return;
+        }
         this.cancelCountdownsIn(slotIndex);
+        this.clearRestFor(slotIndex);
         this.updateEntry(slotIndex, (entry) => entry.copy({ status: 'SKIPPED', performed: null }));
     }
 
     undoSkip(slotIndex : number) : void
     {
+        if (this.activeEntry(slotIndex)?.status !== 'SKIPPED')
+        {
+            return;
+        }
         this.updateEntry(slotIndex, (entry) => entry.copy({ status: 'PENDING', performed: null }));
     }
 
@@ -497,6 +517,8 @@ export class ActiveWorkoutController
         {
             return;
         }
+        // Starting a set ends the rest before it. Left running, the rest would finish mid-set with its own alert and take over the notification.
+        this.clearRest();
         const target = entry.targetSeconds(set);
         // Resuming means the pause left time on the clock; anything else is a fresh start with a prep buffer.
         const resuming = set.remainingSeconds >= 1 && set.remainingSeconds < target;
@@ -590,6 +612,24 @@ export class ActiveWorkoutController
         this.syncNotification();
     }
 
+    private clearRest() : void
+    {
+        if (this.subject.value.rest != null)
+        {
+            this.setState((state) => state.copy({ rest: null }));
+            this.syncNotification();
+        }
+    }
+
+    // A rest belongs to the exercise whose set started it. Once that exercise is finished, skipped or swapped for an alternative, a countdown to its next set means nothing.
+    private clearRestFor(slotIndex : number) : void
+    {
+        if (this.subject.value.rest?.slotIndex === slotIndex)
+        {
+            this.clearRest();
+        }
+    }
+
     // --- Ticker ---
 
     private ensureTicker() : void
@@ -660,7 +700,8 @@ export class ActiveWorkoutController
                 }
             });
         });
-        const rest = current.rest;
+        // Read after the sets, not from the snapshot above: a timed set that just finished may have started a rest, and acting on the rest it replaced would clear the new one.
+        const rest = this.subject.value.rest;
         if (rest != null)
         {
             anyRunning = true;
@@ -727,16 +768,28 @@ export class ActiveWorkoutController
 
     finalizeExercise(slotIndex : number) : Promise<void>
     {
-        return this.finalizeExerciseNow(slotIndex).catch((error : unknown) => console.warn('Completing the exercise failed', error));
+        return this.completion(slotIndex).catch((error : unknown) =>
+        {
+            console.warn('Completing the exercise failed', error);
+            this.report('This exercise could not be saved. Try again.');
+        });
     }
 
-    // Records performed sets, carries them forward as the exercise's next defaults, and remembers the chosen option.
+    // One completion per slot at a time: a second request joins the one already running. That lets "Finish workout" wait for a "Complete exercise" that is still being saved instead of counting its exercise as unfinished.
+    private completion(slotIndex : number) : Promise<void>
+    {
+        const running = this.completions.get(slotIndex);
+        if (running != null)
+        {
+            return running;
+        }
+        const work = this.finalizeExerciseNow(slotIndex).finally(() => this.completions.delete(slotIndex));
+        this.completions.set(slotIndex, work);
+        return work;
+    }
+
     private async finalizeExerciseNow(slotIndex : number) : Promise<void>
     {
-        if (this.finalizing.has(slotIndex))
-        {
-            return;
-        }
         this.cancelCountdownsIn(slotIndex);
         const slot = this.subject.value.slots[slotIndex];
         if (slot == null)
@@ -748,46 +801,25 @@ export class ActiveWorkoutController
         {
             return;
         }
-        this.finalizing.add(slotIndex);
-        try
+        const results = entry.sets.map((set) =>
         {
-            const results = entry.sets.map((set) =>
-            {
-                const performed = set.completed && !set.skipped;
-                return new ExerciseSet(entry.resolveValue(set), entry.resolveWeight(set), '', !performed);
-            });
-            const performed = results.filter((set) => !set.skipped);
-            let progressEntryId : number | null = null;
-            if (performed.length > 0)
-            {
-                progressEntryId = await this.recordResults(slot, entry, slotIndex, results);
-            }
-            this.updateEntry(slotIndex, (current) => current.copy({
-                status: performed.length === 0 ? 'SKIPPED' : 'COMPLETED',
-                performed: results,
-                progressEntryId
-            }));
-        }
-        finally
-        {
-            this.finalizing.delete(slotIndex);
-        }
+            const performed = set.completed && !set.skipped;
+            return new ExerciseSet(entry.resolveValue(set), entry.resolveWeight(set), '', !performed);
+        });
+        const performed = results.filter((set) => !set.skipped);
+        const progressEntryId = performed.length > 0 ? await this.deps.repository.recordExerciseResult(this.resultFor(slot, entry, slotIndex, results)) : null;
+        this.clearRestFor(slotIndex);
+        this.updateEntry(slotIndex, (current) => current.copy({
+            status: performed.length === 0 ? 'SKIPPED' : 'COMPLETED',
+            performed: results,
+            progressEntryId
+        }));
     }
 
-    private async recordResults(slot : SlotState, entry : ExerciseState, slotIndex : number, results : readonly ExerciseSet[]) : Promise<number>
+    // What completing the exercise stores: the logged session, the performed sets carried forward as the exercise's next defaults, and the chosen option of a slot with alternatives. The repository writes all three in one transaction, so a failure leaves nothing behind for a retry to log twice.
+    private resultFor(slot : SlotState, entry : ExerciseState, slotIndex : number, results : readonly ExerciseSet[]) : ExerciseResult
     {
         const exercise = entry.exercise;
-        const progressEntryId = await this.deps.repository.recordProgress(new ProgressEntry({
-            exerciseId: exercise.id,
-            routineId: this.routineId,
-            scheduleId: this.scheduleId,
-            date: this.subject.value.date,
-            completedAt: this.now(),
-            metric: exercise.metric,
-            weightUnit: entry.weightUnit,
-            distanceUnit: entry.distanceUnit,
-            sets: results
-        }));
         const inputs = entry.sets.map((set, index) =>
         {
             const result = results[index];
@@ -802,16 +834,24 @@ export class ActiveWorkoutController
                 performedWeight: result.skipped ? null : result.weight
             };
         });
-        const defaults = PostWorkoutDefaults.build(exercise.metric, inputs, entry.distanceUnit, entry.weightUnit);
-        await this.deps.repository.updateExerciseDefaults(exercise.id, defaults, entry.weightUnit, entry.distanceUnit);
-        if (this.userSettings.rememberAlternativeChoice && slot.hasAlternatives)
-        {
-            await this.deps.repository.setPreferredOption(this.routineId, slotIndex, exercise.id);
-        }
-        return progressEntryId;
+        return {
+            entry: new ProgressEntry({
+                exerciseId: exercise.id,
+                routineId: this.routineId,
+                scheduleId: this.scheduleId,
+                date: this.subject.value.date,
+                completedAt: this.now(),
+                metric: exercise.metric,
+                weightUnit: entry.weightUnit,
+                distanceUnit: entry.distanceUnit,
+                sets: results
+            }),
+            defaults: PostWorkoutDefaults.build(exercise.metric, inputs, entry.distanceUnit, entry.weightUnit),
+            rememberSlot: this.userSettings.rememberAlternativeChoice && slot.hasAlternatives ? slotIndex : null
+        };
     }
 
-    // Undoes "Complete exercise": the progress row is removed and the defaults that finalising overwrote are put back, while the typed sets stay so only the mistake needs fixing.
+    // Undoes "Complete exercise": the progress row is removed and the defaults that finalising overwrote are put back, while the typed sets stay so only the mistake needs fixing. If storage refuses, the exercise goes back to completed, because its session is still logged.
     reopenExercise(slotIndex : number) : void
     {
         const entry = this.activeEntry(slotIndex);
@@ -820,64 +860,96 @@ export class ActiveWorkoutController
             return;
         }
         this.updateEntry(slotIndex, (current) => current.copy({ status: 'ACTIVE', performed: null, progressEntryId: null }));
-        this.background((async () =>
+        this.deps.repository.revertExerciseResult(entry.progressEntryId, entry.exercise).catch((error : unknown) =>
         {
-            if (entry.progressEntryId != null)
-            {
-                await this.deps.repository.deleteProgressEntry(entry.progressEntryId);
-            }
-            const original = entry.exercise;
-            await this.deps.repository.updateExerciseDefaults(original.id, original.sets, original.weightUnit, original.distanceUnit);
-        })());
+            console.warn('Reopening the exercise failed', error);
+            this.updateEntry(slotIndex, (current) => current.status === 'ACTIVE' && current.progressEntryId == null
+                ? current.copy({ status: 'COMPLETED', performed: entry.performed, progressEntryId: entry.progressEntryId })
+                : current);
+            this.report('This exercise could not be reopened. Try again.');
+        });
     }
 
-    // Finishes the whole routine: open exercises with logged sets are recorded, untouched ones count as skipped.
+    // Finishes the whole routine: open exercises with logged sets are recorded, untouched ones count as skipped. It runs once at a time, and a failure leaves the workout open with a message so nothing is lost and it can be tried again.
     async finishWorkout() : Promise<void>
     {
+        const before = this.subject.value;
+        if (before.finishing || before.finished || before.routine == null)
+        {
+            return;
+        }
+        this.setState((state) => state.copy({ finishing: true, error: null }));
         try
         {
-            for (let index = 0; index < this.subject.value.slots.length; index++)
-            {
-                const status = this.subject.value.slots[index].active.status;
-                if (status === 'ACTIVE')
-                {
-                    await this.finalizeExerciseNow(index);
-                }
-                else if (status === 'PENDING')
-                {
-                    this.updateEntry(index, (entry) => entry.copy({ status: 'SKIPPED' }));
-                }
-            }
-            const finalState = this.subject.value;
-            const routine = finalState.routine;
-            if (routine == null)
-            {
-                return;
-            }
-            const completed = finalState.completedCount;
-            let status = CompletionStatus.SKIPPED;
-            if (completed === finalState.slots.length)
-            {
-                status = CompletionStatus.COMPLETED;
-            }
-            else if (completed > 0)
-            {
-                status = CompletionStatus.PARTIAL;
-            }
-            await this.deps.repository.recordCompletion(finalState.date, this.scheduleId, this.routineId, routine.name, status);
-            this.sessionCleared = true;
-            await this.whenIdle();
-            await this.deps.repository.clearSession(this.routineId, this.scheduleId, finalState.date);
-            this.stopTicker();
-            this.deps.timerHost.cancelWake();
-            this.scheduledWake = null;
-            this.deps.notifier.stop();
-            this.setState((state) => state.copy({ rest: null, finished: true }));
+            await this.finishNow(before.routine.name);
         }
         catch (error)
         {
             console.warn('Finishing the workout failed', error);
+            this.setState((state) => state.copy({ finishing: false, error: 'The workout could not be saved. Try again.' }));
         }
+    }
+
+    private async finishNow(routineName : string) : Promise<void>
+    {
+        // Completions still being saved from "Complete exercise" settle first so their exercises are counted.
+        await Promise.all([...this.completions.values()]);
+        for (let index = 0; index < this.subject.value.slots.length; index++)
+        {
+            const status = this.subject.value.slots[index].active.status;
+            if (status === 'ACTIVE')
+            {
+                await this.completion(index);
+            }
+            else if (status === 'PENDING')
+            {
+                this.updateEntry(index, (entry) => entry.copy({ status: 'SKIPPED' }));
+            }
+        }
+        const finalState = this.subject.value;
+        const completed = finalState.completedCount;
+        let status = CompletionStatus.SKIPPED;
+        if (completed === finalState.slots.length)
+        {
+            status = CompletionStatus.COMPLETED;
+        }
+        else if (completed > 0)
+        {
+            status = CompletionStatus.PARTIAL;
+        }
+        await this.deps.repository.recordCompletion(finalState.date, this.scheduleId, this.routineId, routineName, status);
+        await this.discardSession(finalState.date);
+        this.stopTicker();
+        this.deps.timerHost.cancelWake();
+        this.scheduledWake = null;
+        this.deps.notifier.stop();
+        this.setState((state) => state.copy({ rest: null, finishing: false, finished: true }));
+    }
+
+    // Session writes stop before the row is deleted so a late one cannot bring it back; if the delete fails they resume, because the workout stays open.
+    private async discardSession(date : LocalDate) : Promise<void>
+    {
+        this.sessionCleared = true;
+        try
+        {
+            await this.whenIdle();
+            await this.deps.repository.clearSession(this.routineId, date);
+        }
+        catch (error)
+        {
+            this.sessionCleared = false;
+            throw error;
+        }
+    }
+
+    private report(message : string) : void
+    {
+        this.setState((state) => state.copy({ error: message }));
+    }
+
+    dismissError() : void
+    {
+        this.setState((state) => state.copy({ error: null }));
     }
 
     private background(work : Promise<void>) : void

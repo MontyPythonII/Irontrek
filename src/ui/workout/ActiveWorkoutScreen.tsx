@@ -192,7 +192,7 @@ export function ActiveWorkoutScreen() : React.JSX.Element
     const bottomBar = state.loading || state.missing ? undefined : (
         <View style={styles.bottomBar}>
             {state.rest != null ? <RestChip rest={state.rest} onSkip={() => controller.skipRest()} /> : null}
-            <Button mode="contained" onPress={finish} style={styles.flex} testID="finishWorkout">
+            <Button mode="contained" onPress={finish} disabled={state.finishing} loading={state.finishing} style={styles.flex} testID="finishWorkout">
                 {state.allResolved ? 'Finish workout' : 'Finish early'}
             </Button>
         </View>
@@ -232,6 +232,7 @@ export function ActiveWorkoutScreen() : React.JSX.Element
     return (
         <ScreenScaffold titleContent={titleContent} onBack={() => navigation.goBack()} bottomBar={bottomBar} insetBottom testID="workoutScreen">
             {state.slots.length > 0 ? <ProgressBar progress={state.resolvedCount / state.slots.length} testID="workoutProgress" /> : null}
+            {state.error != null ? <ErrorBanner message={state.error} onDismiss={() => controller.dismissError()} /> : null}
             {body()}
 
             {confirmFinish ? (
@@ -646,6 +647,18 @@ function SkippedCard({ slotIndex, entry, onUndo } : { slotIndex : number; entry 
     );
 }
 
+// A save that failed stays on screen until dismissed. A snackbar would cover the Finish button the user needs for the retry and disappear on its own.
+function ErrorBanner({ message, onDismiss } : { message : string; onDismiss : () => void }) : React.JSX.Element
+{
+    const theme = useAppTheme();
+    return (
+        <View style={[styles.errorBanner, { backgroundColor: theme.colors.errorContainer }]} testID="workoutError">
+            <Text variant="bodyMedium" style={[styles.flex, { color: theme.colors.onErrorContainer }]}>{message}</Text>
+            <Button mode="text" compact textColor={theme.colors.onErrorContainer} onPress={onDismiss} testID="workoutErrorDismiss">Dismiss</Button>
+        </View>
+    );
+}
+
 function RestChip({ rest, onSkip } : { rest : RestState; onSkip : () => void }) : React.JSX.Element
 {
     const theme = useAppTheme();
@@ -712,6 +725,7 @@ const styles = StyleSheet.create({
     fullWidth: { alignSelf: 'stretch' },
     list: { paddingHorizontal: 16, paddingTop: 8, paddingBottom: 24, gap: 10 },
     bottomBar: { flexDirection: 'row', alignItems: 'center', padding: 16, gap: 12 },
+    errorBanner: { flexDirection: 'row', alignItems: 'center', paddingLeft: 16, paddingRight: 8, paddingVertical: 4 },
     inlineRow: { flexDirection: 'row', alignItems: 'center' },
     titleBlock: { marginLeft: 12 },
     optionBlock: { marginTop: 10 },

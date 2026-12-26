@@ -3,11 +3,19 @@ import { LocalDate } from '../model/LocalDate';
 import { MAX_SLOT_OPTIONS, Routine, RoutineSlot } from '../model/Routine';
 import { Schedule, ScheduleFields } from '../model/Schedule';
 import { ExerciseMetric } from '../model/Units';
-import { alignSyncIds, isFirstUpdate, randomSyncId, SyncIdAlignment } from './SyncIdAlignment';
+import { alignSyncIds, isFirstUpdate, nameKey, randomSyncId, SyncIdAlignment } from './SyncIdAlignment';
 
 /*
  * Three-way merge of a re-shared schedule into the recipient's linked copy. "base" is the sender's version as the recipient last received it, "incoming" the sender's current version, and "local" the recipient's copy as it stands. A field takes the sender's value only when the sender changed it since base and the recipient left it alone. Without a base (the first update from this sender) the sender's plan wins instead. Nothing the recipient has is ever removed, and once the recipient has trained an exercise its reps, weights and units stay theirs, because after every workout those hold the recipient's own progression. Items are first paired by sync id and then by name (see SyncIdAlignment), so copies that were never linked still update in place.
  */
+
+// Which of the recipient's items took the sender's sync ids in an update, so storage can take those ids away from any other row still carrying them.
+export interface AdoptedSyncIds
+{
+    readonly schedule : boolean;
+    readonly routines : ReadonlySet<string>;
+    readonly exercises : ReadonlySet<string>;
+}
 
 // What an update changed, for the confirmation message; all zero means the copy was already up to date. newlyLinked reports that the copy, or items in it, now carry the sender's sync ids.
 export interface ScheduleUpdateSummary
@@ -30,16 +38,18 @@ export interface ScheduleUpdatePlan
     readonly newRoutines : readonly Routine[];
     readonly changedRoutines : readonly Routine[];
     readonly received : Schedule;
+    readonly adopted : AdoptedSyncIds;
     readonly summary : ScheduleUpdateSummary;
 }
 
-// What the merge knows about the recipient beyond the copy being updated. Library items let a sync id fall back to an item the recipient took out of the plan but kept, so it is reused instead of duplicated. Trained exercises (by row id) keep the recipient's numbers on a first update. newSyncId names items from codes that carry no ids.
+// What the merge knows about the recipient beyond the copy being updated. Library items let a sync id fall back to an item the recipient took out of the plan but kept, so it is reused instead of duplicated. Trained exercises (by row id) keep the recipient's numbers. newSyncId names items from codes that carry no ids. keepLocalDates is set for codes that carry no dates, whose decoded start and end are placeholders.
 export interface SyncContext
 {
     readonly exercises : readonly Exercise[];
     readonly routines : readonly Routine[];
     readonly trainedExerciseIds? : ReadonlySet<number>;
     readonly newSyncId? : () => string;
+    readonly keepLocalDates? : boolean;
 }
 
 const EMPTY_CONTEXT : SyncContext = { exercises: [], routines: [] };
@@ -68,13 +78,15 @@ export function mergeValue<T>(base : T, incoming : T, local : T, same : (a : T, 
     return same(local, base) ? incoming : local;
 }
 
-// Without a base there is no telling which differences the sender made, so the recipient's copy stands in for the base and every difference counts as the sender's; whether the recipient has trained the exercise then decides whose numbers stay.
+// Without a base there is no telling which differences the sender made, so the recipient's copy stands in for the base and every difference counts as the sender's. A trained exercise keeps the recipient's numbers either way: training at exactly the numbers received leaves them equal to the base, which must not make the exercise look untouched.
 export function mergeExercise(local : Exercise, incoming : Exercise, base : Exercise | null, trained : boolean = false) : Exercise
 {
     const reference = base ?? local;
     const pick = <T>(read : (exercise : Exercise) => T, same? : (a : T, b : T) => boolean) : T => mergeValue(read(reference), read(incoming), read(local), same);
     const metric = pick((exercise) => exercise.metric);
-    const untouched = base == null ? !trained : sameNumbers(local, base);
+    const untouched = !trained && (base == null || sameNumbers(local, base));
+    // Senders that predate rep ranges never write one, so on a first update a missing range says nothing about the sender's plan.
+    const rangeUnknown = base == null && incoming.repRange == null;
     return local.copy({
         name: pick((exercise) => exercise.name),
         description: pick((exercise) => exercise.description),
@@ -82,7 +94,7 @@ export function mergeExercise(local : Exercise, incoming : Exercise, base : Exer
         uniformSets: pick((exercise) => exercise.uniformSets),
         barExercise: pick((exercise) => exercise.barExercise),
         restSeconds: pick((exercise) => exercise.restSeconds),
-        repRange: pick((exercise) => exercise.repRange, sameRange),
+        repRange: rangeUnknown ? local.repRange : pick((exercise) => exercise.repRange, sameRange),
         ...mergeSets(local, incoming, reference, metric, untouched)
     });
 }
@@ -171,6 +183,7 @@ class ScheduleMerger
     private readonly baseExercises : Map<string, Exercise>;
     private readonly baseRoutines : Map<string, Routine>;
     private readonly trainedExerciseIds : ReadonlySet<number>;
+    private readonly keepLocalDates : boolean;
     private readonly mergedExercises : Map<string, Exercise> = new Map();
     private readonly mergedRoutines : Map<string, Routine> = new Map();
     private readonly createdExercises : Map<string, Exercise> = new Map();
@@ -192,6 +205,7 @@ class ScheduleMerger
         this.baseRoutines = indexBySyncId(baseRoutines);
         this.baseExercises = indexBySyncId(baseRoutines.flatMap((routine) => routine.allExercises));
         this.trainedExerciseIds = context.trainedExerciseIds ?? new Set();
+        this.keepLocalDates = context.keepLocalDates ?? false;
     }
 
     plan() : ScheduleUpdatePlan
@@ -218,6 +232,7 @@ class ScheduleMerger
             newRoutines: [...this.createdRoutines.values()],
             changedRoutines: itemsToWrite(this.changedRoutineIds, aligned.adoptedRoutines, this.mergedRoutines),
             received: this.incoming,
+            adopted: { schedule: aligned.scheduleAdopted, routines: aligned.adoptedRoutines, exercises: aligned.adoptedExercises },
             summary: {
                 exercisesChanged: this.changedExerciseIds.size,
                 exercisesAdded: this.createdExercises.size + this.untrackedExercises.length,
@@ -277,13 +292,21 @@ class ScheduleMerger
         const options = local.slots.map((slot) => slot.options.map((option) => this.currentExercise(option)));
         const preferred = local.slots.map((slot) => slot.safePreferredIndex);
         const inRoutine = (syncId : string) : boolean => options.some((list) => list.some((option) => option.syncId === syncId));
+        const incomingIds = new Set(incoming.allExercises.map((exercise) => exercise.syncId));
+        // The two phones can hold one exercise as different rows (one row per routine on one phone, a single shared row on the other), and pairing links only one of them. A same-named exercise that is already in this routine and paired with nothing the sender has here is that exercise, so it stands in for the incoming option instead of gaining a twin.
+        const standInSlot = (option : Exercise) : number =>
+        {
+            const name = nameKey(option.name);
+            return options.findIndex((list) => list.some((candidate) => !incomingIds.has(candidate.syncId) && nameKey(candidate.name) === name));
+        };
         let cursor = -1;
         let added = false;
         for (const slot of incoming.slots)
         {
             const ids = new Set(slot.options.map((option) => option.syncId).filter((syncId) => syncId.length > 0));
-            const fresh = slot.options.filter((option) => ids.has(option.syncId) && !known.has(option.syncId) && !inRoutine(option.syncId));
-            const at = options.findIndex((list) => list.some((option) => ids.has(option.syncId)));
+            const fresh = slot.options.filter((option) => ids.has(option.syncId) && !known.has(option.syncId) && !inRoutine(option.syncId) && standInSlot(option) < 0);
+            const linkedAt = options.findIndex((list) => list.some((option) => ids.has(option.syncId)));
+            const at = linkedAt >= 0 ? linkedAt : slot.options.map(standInSlot).find((index) => index >= 0) ?? -1;
             if (at >= 0)
             {
                 for (const option of fresh)
@@ -330,12 +353,17 @@ class ScheduleMerger
         });
     }
 
-    // On a first update the recipient's copy stands in for the base, so the sender's name and dates win.
+    // On a first update the recipient's copy stands in for the base, so the sender's name and dates win. A code that carries no dates decodes with placeholders (today, no end), which must never replace the recipient's real ones.
     private mergeDetails() : Pick<ScheduleFields, 'name' | 'startDate' | 'endDate'>
     {
         const base = this.base ?? this.local;
+        const name = mergeValue(base.name, this.incoming.name, this.local.name);
+        if (this.keepLocalDates)
+        {
+            return { name, startDate: this.local.startDate, endDate: this.local.endDate };
+        }
         return {
-            name: mergeValue(base.name, this.incoming.name, this.local.name),
+            name,
             startDate: mergeValue(base.startDate, this.incoming.startDate, this.local.startDate, (a, b) => a.toString() === b.toString()),
             endDate: mergeValue(base.endDate, this.incoming.endDate, this.local.endDate, sameOptionalDate)
         };

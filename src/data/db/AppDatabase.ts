@@ -51,7 +51,8 @@ export class AppDatabase
             }
             catch (error)
             {
-                await this.executor.exec('ROLLBACK');
+                // The caller needs the failure that aborted the work. SQLite may already have rolled the transaction back (a full disk does), in which case the rollback fails too and must not replace it.
+                await this.executor.exec('ROLLBACK').catch((rollbackError : unknown) => console.warn('Rolling back a failed write also failed', rollbackError));
                 throw error;
             }
         });

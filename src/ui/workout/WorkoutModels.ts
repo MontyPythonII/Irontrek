@@ -297,12 +297,14 @@ export interface WorkoutUiStateFields
     cue : CueKind | null;
     keepScreenOn : boolean;
     showDescriptions : boolean;
+    finishing : boolean;
     finished : boolean;
+    error : string | null;
 }
 
 /*
  * WorkoutUiState
- * Everything the active workout screen renders.
+ * Everything the active workout screen renders. finishing is true while "Finish workout" is being saved, and error is the message of a save that failed, shown until dismissed.
  */
 export class WorkoutUiState implements WorkoutUiStateFields
 {
@@ -316,7 +318,9 @@ export class WorkoutUiState implements WorkoutUiStateFields
     readonly cue : CueKind | null;
     readonly keepScreenOn : boolean;
     readonly showDescriptions : boolean;
+    readonly finishing : boolean;
     readonly finished : boolean;
+    readonly error : string | null;
 
     constructor(init : Partial<WorkoutUiStateFields> = {})
     {
@@ -330,7 +334,9 @@ export class WorkoutUiState implements WorkoutUiStateFields
         this.cue = init.cue ?? null;
         this.keepScreenOn = init.keepScreenOn ?? true;
         this.showDescriptions = init.showDescriptions ?? true;
+        this.finishing = init.finishing ?? false;
         this.finished = init.finished ?? false;
+        this.error = init.error ?? null;
     }
 
     copy(changes : Partial<WorkoutUiStateFields>) : WorkoutUiState
@@ -346,7 +352,9 @@ export class WorkoutUiState implements WorkoutUiStateFields
             cue: this.cue,
             keepScreenOn: this.keepScreenOn,
             showDescriptions: this.showDescriptions,
+            finishing: this.finishing,
             finished: this.finished,
+            error: this.error,
             ...changes
         });
     }
@@ -413,6 +421,7 @@ export const SessionCodec =
                 return slot;
             }
             const entries = new Map(slot.entries);
+            const restored = new Set<number>();
             const savedEntries = saved.optJSONObject('entries');
             for (const key of savedEntries == null ? [] : savedEntries.keys())
             {
@@ -424,13 +433,11 @@ export const SessionCodec =
                     continue;
                 }
                 entries.set(optionIndex, decodeEntry(entryJson, buildEntry(option)));
+                restored.add(optionIndex);
             }
-            const selected = Math.min(Math.max(saved.optInt('selected', slot.selectedIndex), 0), slot.options.length - 1);
-            if (!entries.has(selected))
-            {
-                entries.set(selected, buildEntry(slot.options[selected]));
-            }
-            return slot.copy({ selectedIndex: selected, entries });
+            // The saved choice is a position, and it only still means the same exercise when that option's saved state was restored. After the slot's options were edited, the slot keeps its own default instead of landing on whatever now sits at that position.
+            const savedChoice = saved.optInt('selected', -1);
+            return slot.copy({ selectedIndex: restored.has(savedChoice) ? savedChoice : slot.selectedIndex, entries });
         });
     }
 };

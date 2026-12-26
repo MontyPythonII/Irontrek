@@ -15,6 +15,7 @@ import { EMPTY_ARRAY, JsonArray, JsonFormatError, JsonObject } from './JsonReade
 const PREFIX : string = 'irontrek:';
 const FORMAT_VERSION : number = 2;
 const Z_BUF_ERROR : number = -5;
+const NOTHING_SHARED : string = 'This share code does not contain a routine or schedule.';
 
 export const SHARE_PREFIX : string = PREFIX;
 
@@ -40,10 +41,10 @@ export interface SharedHistory
     readonly completions : readonly SharedCompletion[];
 }
 
-// Result of decoding a share code: either a routine or a whole schedule (optionally with the sender's history), with all exercises embedded and no database ids.
+// Result of decoding a share code: either a routine or a whole schedule (optionally with the sender's history), with all exercises embedded and no database ids. dated is false when the code carried no start date (the Flutter format never does), in which case the schedule's dates are placeholders.
 export type SharePayload =
     | { readonly kind : 'routine'; readonly routine : Routine }
-    | { readonly kind : 'schedule'; readonly schedule : Schedule; readonly history : SharedHistory | null };
+    | { readonly kind : 'schedule'; readonly schedule : Schedule; readonly history : SharedHistory | null; readonly dated : boolean };
 
 /*
  * ShareCodecError
@@ -145,6 +146,11 @@ export function decode(raw : string, today : LocalDate = LocalDate.now()) : Shar
     try
     {
         const root = JsonObject.parse(json);
+        // A backup file is JSON with a top-level "routines" list, which would otherwise read as a legacy schedule with nothing in it.
+        if (root.optString('type', '') === 'backup')
+        {
+            throw new ShareCodecError('This is a backup file, not a share code. Restore it from Settings.');
+        }
         if (root.has('routine'))
         {
             return { kind: 'routine', routine: routineFromJson(root.getJSONObject('routine')) };
@@ -152,11 +158,11 @@ export function decode(raw : string, today : LocalDate = LocalDate.now()) : Shar
         if (root.has('schedule'))
         {
             const body = root.getJSONObject('schedule');
-            return { kind: 'schedule', schedule: scheduleFromJson(body, today), history: historyFromJson(body) };
+            return { kind: 'schedule', schedule: scheduleFromJson(body, today), history: historyFromJson(body), dated: LocalDate.tryParse(body.optString('startDate')) != null };
         }
         if (root.has('r') || root.has('routines'))
         {
-            return { kind: 'schedule', schedule: legacyScheduleFromJson(root, today), history: null };
+            return { kind: 'schedule', schedule: legacyScheduleWithRoutines(root, today), history: null, dated: false };
         }
         if (root.has('e') && root.has('n'))
         {
@@ -171,7 +177,7 @@ export function decode(raw : string, today : LocalDate = LocalDate.now()) : Shar
         }
         throw error;
     }
-    throw new ShareCodecError('This share code does not contain a routine or schedule.');
+    throw new ShareCodecError(NOTHING_SHARED);
 }
 
 // --- JSON writers ---
@@ -471,6 +477,17 @@ function legacyScheduleFromJson(json : JsonObject, today : LocalDate) : Schedule
         return routine == null ? [] : [routine];
     });
     return new Schedule({ name: json.optString('n', json.optString('name', 'Schedule')), startDate: today, days });
+}
+
+// The legacy format is recognised by a key as common as "routines", so unrelated JSON can land here. Something that yields no routine is not a schedule anyone shared.
+function legacyScheduleWithRoutines(json : JsonObject, today : LocalDate) : Schedule
+{
+    const schedule = legacyScheduleFromJson(json, today);
+    if ((json.optJSONArray('r') ?? json.optJSONArray('routines') ?? EMPTY_ARRAY).length() === 0)
+    {
+        throw new ShareCodecError(NOTHING_SHARED);
+    }
+    return schedule;
 }
 
 function pickRoutines(routines : readonly Routine[], indices : JsonArray) : Routine[]

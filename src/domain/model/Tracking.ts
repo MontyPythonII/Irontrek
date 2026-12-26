@@ -115,12 +115,13 @@ export interface ScheduleHistory
     readonly completions : readonly WorkoutCompletion[];
 }
 
-// Per-exercise aggregate used by the progress grid: how many sessions were logged and when the latest happened.
+// Per-exercise aggregate used by the progress grid: how many sessions were logged, when the latest was saved, and the latest day one belongs to. The two differ for a back-filled session, which is saved long after its day.
 export interface ProgressSummary
 {
     readonly exerciseId : number;
     readonly sessionCount : number;
     readonly lastCompletedAt : number | null;
+    readonly lastDate : LocalDate | null;
 }
 
 // Peak load of one logged session, already converted into the owning exercise's current unit so the grid sparkline stays on one scale.

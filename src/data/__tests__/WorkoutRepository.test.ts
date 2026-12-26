@@ -1,3 +1,4 @@
+import * as Formatters from '../../domain/logic/Formatters';
 import { isUpToDate } from '../../domain/logic/ScheduleSync';
 import { Exercise, ExerciseSet, RepRange } from '../../domain/model/Exercise';
 import { LocalDate } from '../../domain/model/LocalDate';
@@ -41,6 +42,12 @@ async function saveRoutine(name : string, ...slots : Exercise[][]) : Promise<Rou
     const routine = new Routine({ name, slots: slots.map((options) => new RoutineSlot(options)) });
     const id = await env.repository.saveRoutine(routine);
     return (await env.repository.getRoutine(id)) as Routine;
+}
+
+// A week that trains the given routine on its first day only.
+function weekOf(routine : Routine) : Routine[][]
+{
+    return [[routine], [], [], [], [], [], []];
 }
 
 function progress(exerciseId : number, completedAt : number, sets : ExerciseSet[], weightUnit : WeightUnit = WeightUnit.LBS, date : LocalDate = today) : ProgressEntry
@@ -215,20 +222,45 @@ describe('WorkoutRepository routines and schedules', () =>
 
 describe('WorkoutRepository tracking', () =>
 {
-    it('upserts sessions treating a null schedule as a value', async () =>
+    it('keeps one session per routine and day', async () =>
     {
         const routine = await saveRoutine('Push', [await saveExercise('Bench')]);
         await env.repository.saveSession(routine.id, null, today, 'first');
         await env.repository.saveSession(routine.id, null, today, 'second');
-        expect(await env.repository.loadSession(routine.id, null, today)).toBe('second');
+        expect(await env.repository.loadSession(routine.id, today)).toBe('second');
         expect(await env.executor.all('SELECT * FROM workout_sessions')).toHaveLength(1);
         const ids = await firstValue(env.repository.observeSessionRoutineIds(today));
         expect([...ids]).toEqual([routine.id]);
         await env.repository.saveSession(routine.id, null, today.minusDays(2), 'old');
         await env.repository.pruneSessionsBefore(today.minusDays(1));
-        expect(await env.repository.loadSession(routine.id, null, today.minusDays(2))).toBeNull();
-        await env.repository.clearSession(routine.id, null, today);
-        expect(await env.repository.loadSession(routine.id, null, today)).toBeNull();
+        expect(await env.repository.loadSession(routine.id, today.minusDays(2))).toBeNull();
+        await env.repository.clearSession(routine.id, today);
+        expect(await env.repository.loadSession(routine.id, today)).toBeNull();
+    });
+
+    // D4: the dashboard offers "Resume" per routine and day, so the session must be found whichever schedule is active now.
+    it('resumes a session after the active schedule changed', async () =>
+    {
+        const routine = await saveRoutine('Push', [await saveExercise('Bench')]);
+        const first = await env.repository.saveSchedule(new Schedule({ name: 'First', startDate: today, days: weekOf(routine) }));
+        const second = await env.repository.saveSchedule(new Schedule({ name: 'Second', startDate: today, days: weekOf(routine) }));
+        await env.repository.saveSession(routine.id, first, today, 'paused');
+        expect(await env.repository.loadSession(routine.id, today)).toBe('paused');
+        await env.repository.saveSession(routine.id, second, today, 'continued');
+        expect(await env.executor.all('SELECT scheduleId FROM workout_sessions')).toEqual([{ scheduleId: second }]);
+        expect(await env.repository.loadSession(routine.id, today)).toBe('continued');
+    });
+
+    it('reads the newest row and clears them all when an older database holds one per schedule', async () =>
+    {
+        const routine = await saveRoutine('Push', [await saveExercise('Bench')]);
+        const scheduleId = await env.repository.saveSchedule(new Schedule({ name: 'Plan', startDate: today, days: weekOf(routine) }));
+        const insert = 'INSERT INTO workout_sessions (routineId, scheduleId, dateKey, payload, updatedAt) VALUES (?, ?, ?, ?, ?)';
+        await env.executor.run(insert, [routine.id, null, today.toString(), 'older', 100]);
+        await env.executor.run(insert, [routine.id, scheduleId, today.toString(), 'newer', 200]);
+        expect(await env.repository.loadSession(routine.id, today)).toBe('newer');
+        await env.repository.clearSession(routine.id, today);
+        expect(await env.executor.all('SELECT * FROM workout_sessions')).toHaveLength(0);
     });
 
     it('replaces a completion for the same routine and day', async () =>
@@ -255,7 +287,7 @@ describe('WorkoutRepository tracking', () =>
         expect(entries.map((entry) => entry.completedAt)).toEqual([1000, 2000]);
         expect(entries[0].sets[1].skipped).toBe(true);
         const summaries = await firstValue(env.repository.observeProgressSummaries());
-        expect(summaries.get(bench.id)).toEqual({ exerciseId: bench.id, sessionCount: 2, lastCompletedAt: 2000 });
+        expect(summaries.get(bench.id)).toEqual({ exerciseId: bench.id, sessionCount: 2, lastCompletedAt: 2000, lastDate: today.plusDays(1) });
         const sparklines = await firstValue(env.repository.observeSparklines());
         expect(sparklines.get(bench.id)).toEqual([{ completedAt: 1000, maxWeight: 100 }, { completedAt: 2000, maxWeight: 110 }]);
         const dates = await firstValue(env.repository.observeProgressDates());
@@ -293,8 +325,198 @@ describe('WorkoutRepository tracking', () =>
         await env.repository.clearAllProgress();
         expect(await env.repository.getAllProgress()).toHaveLength(0);
         expect(await env.repository.getAllCompletions()).toHaveLength(0);
-        expect(await env.repository.loadSession(routine.id, null, today)).toBeNull();
+        expect(await env.repository.loadSession(routine.id, today)).toBeNull();
         expect(await env.repository.getAllRoutines()).toHaveLength(1);
+    });
+});
+
+describe('Data layer audit fixes', () =>
+{
+    // Makes every statement that starts with the given SQL fail the way a full disk would.
+    function failStatements(prefix : string) : jest.SpyInstance
+    {
+        const run = env.executor.run.bind(env.executor);
+        return jest.spyOn(env.executor, 'run').mockImplementation((sql, params) => sql.startsWith(prefix) ? Promise.reject(new Error('disk full')) : run(sql, params));
+    }
+
+    function logged(exerciseId : number, routineId : number | null, completedAt : number, date : LocalDate = today) : ProgressEntry
+    {
+        return progress(exerciseId, completedAt, [new ExerciseSet(8, 100)], WeightUnit.LBS, date).copy({ routineId });
+    }
+
+    async function preferredNames(routineId : number) : Promise<string[]>
+    {
+        return ((await env.repository.getRoutine(routineId)) as Routine).slots.map((slot) => slot.primary.name);
+    }
+
+    afterEach(() =>
+    {
+        jest.restoreAllMocks();
+    });
+
+    // D1: deleting an exercise leaves a gap in the stored slot numbers, while a loaded routine numbers its slots without gaps.
+    it('remembers the chosen alternative in the right slot after an earlier slot lost its exercise', async () =>
+    {
+        const squat = await saveExercise('Squat');
+        const press = await saveExercise('Press');
+        const dip = await saveExercise('Dip');
+        const dumbbellRaise = await saveExercise('Dumbbell raise');
+        const machineRaise = await saveExercise('Machine raise');
+        const routine = await saveRoutine('Legs', [squat], [press, dip], [dumbbellRaise, machineRaise]);
+        await env.repository.deleteExercise(squat.id);
+        expect(await preferredNames(routine.id)).toEqual(['Press', 'Dumbbell raise']);
+        await env.repository.setPreferredOption(routine.id, 1, machineRaise.id);
+        expect(await preferredNames(routine.id)).toEqual(['Press', 'Machine raise']);
+    });
+
+    it('never resets a slot for an exercise it does not hold', async () =>
+    {
+        const press = await saveExercise('Press');
+        const dip = await saveExercise('Dip');
+        const curl = await saveExercise('Curl');
+        const stranger = await saveExercise('Stranger');
+        const routine = await env.repository.saveRoutine(new Routine({ name: 'Arms', slots: [new RoutineSlot([press, dip], 1), RoutineSlot.single(curl)] }));
+        await env.repository.setPreferredOption(routine, 0, stranger.id);
+        expect(await preferredNames(routine)).toEqual(['Dip', 'Curl']);
+        // A position that is off by one still lands on the slot that holds the exercise.
+        await env.repository.setPreferredOption(routine, 1, press.id);
+        expect(await preferredNames(routine)).toEqual(['Press', 'Curl']);
+    });
+
+    // D2: left on, the flag made summaries and the editor describe every set by the first one, and saving the editor flattened them.
+    it('ends "same values for all sets" once a workout leaves the sets different', async () =>
+    {
+        const bench = await saveExercise('Bench');
+        const same = [new ExerciseSet(9, 105), new ExerciseSet(9, 105), new ExerciseSet(9, 105)];
+        await env.repository.updateExerciseDefaults(bench.id, same, WeightUnit.LBS, DistanceUnit.METERS);
+        expect((await env.repository.getExercise(bench.id))?.uniformSets).toBe(true);
+        const different = [new ExerciseSet(9, 105), new ExerciseSet(8, 105), new ExerciseSet(6, 95)];
+        await env.repository.updateExerciseDefaults(bench.id, different, WeightUnit.LBS, DistanceUnit.METERS);
+        const stored = (await env.repository.getExercise(bench.id)) as Exercise;
+        expect(stored.uniformSets).toBe(false);
+        expect(stored.sets.map((set) => [set.value, set.weight])).toEqual([[9, 105], [8, 105], [6, 95]]);
+    });
+
+    it('describes sets by their values even when an older database still has the uniform flag on', () =>
+    {
+        const flagged = new Exercise({ name: 'Bench', uniformSets: true, sets: [new ExerciseSet(9, 105), new ExerciseSet(6, 95)] });
+        const summary = Formatters.setsSummary(flagged);
+        expect(summary).toContain('6–9');
+        expect(summary).toContain('95–105');
+    });
+
+    // W3: the logged session, the new defaults and the remembered alternative are one unit of work.
+    it('stores a completed exercise in one transaction', async () =>
+    {
+        const dumbbell = await saveExercise('Dumbbell raise');
+        const machine = await saveExercise('Machine raise');
+        const routine = await saveRoutine('Calves', [dumbbell, machine]);
+        const defaults = [new ExerciseSet(12, 110), new ExerciseSet(10, 110), new ExerciseSet(8, 110)];
+        const id = await env.repository.recordExerciseResult({ entry: logged(machine.id, routine.id, 1000), defaults, rememberSlot: 0 });
+        expect((await env.repository.getAllProgress()).map((entry) => entry.id)).toEqual([id]);
+        expect(((await env.repository.getExercise(machine.id)) as Exercise).sets.map((set) => set.value)).toEqual([12, 10, 8]);
+        expect(await preferredNames(routine.id)).toEqual(['Machine raise']);
+    });
+
+    it('leaves nothing behind when storing a completed exercise fails part-way', async () =>
+    {
+        const bench = await saveExercise('Bench');
+        const routine = await saveRoutine('Push', [bench]);
+        failStatements('INSERT INTO exercise_sets');
+        await expect(env.repository.recordExerciseResult({ entry: logged(bench.id, routine.id, 1000), defaults: [new ExerciseSet(5, 200)], rememberSlot: null })).rejects.toThrow('disk full');
+        jest.restoreAllMocks();
+        expect(await env.repository.getAllProgress()).toHaveLength(0);
+        expect(((await env.repository.getExercise(bench.id)) as Exercise).sets.map((set) => set.weight)).toEqual([100, 100, 100]);
+    });
+
+    it('undoes a completed exercise, giving back its sets, units and uniform flag', async () =>
+    {
+        const bench = await saveExercise('Bench');
+        const original = (await env.repository.getExercise(bench.id)) as Exercise;
+        const entry = logged(bench.id, null, 1000).copy({ weightUnit: WeightUnit.KG });
+        const id = await env.repository.recordExerciseResult({ entry, defaults: [new ExerciseSet(8, 45), new ExerciseSet(6, 50)], rememberSlot: null });
+        expect(((await env.repository.getExercise(bench.id)) as Exercise).uniformSets).toBe(false);
+        await env.repository.revertExerciseResult(id, original);
+        const restored = (await env.repository.getExercise(bench.id)) as Exercise;
+        expect(restored.uniformSets).toBe(true);
+        expect(restored.weightUnit).toBe(WeightUnit.LBS);
+        expect(restored.sets.map((set) => [set.value, set.weight])).toEqual([[8, 100], [8, 100], [8, 100]]);
+        expect(await env.repository.getAllProgress()).toHaveLength(0);
+    });
+
+    // D5: SQLite has already rolled back after some failures, so the rollback throws too and used to replace the real error.
+    it('reports the failure that aborted a write even when the rollback fails as well', async () =>
+    {
+        const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+        const exec = env.executor.exec.bind(env.executor);
+        jest.spyOn(env.executor, 'exec').mockImplementation(async (sql) =>
+        {
+            await exec(sql);
+            if (sql === 'ROLLBACK')
+            {
+                throw new Error('cannot rollback - no transaction is active');
+            }
+        });
+        failStatements('INSERT INTO exercises');
+        await expect(env.repository.saveExercise(Exercise.uniform({ name: 'Bench', sets: 1, value: 1, weight: 0 }))).rejects.toThrow('disk full');
+        expect(warn).toHaveBeenCalled();
+        jest.restoreAllMocks();
+        await saveExercise('Row');
+        expect((await env.repository.getAllExercises()).map((exercise) => exercise.name)).toEqual(['Row']);
+    });
+
+    // P1: a session back-filled for an earlier day is saved after newer ones and must still sort by its day.
+    it('orders history by the day a session belongs to, not by when it was saved', async () =>
+    {
+        const bench = await saveExercise('Bench');
+        await env.repository.recordProgress(progress(bench.id, 1000, [new ExerciseSet(8, 110)]));
+        await env.repository.recordProgress(progress(bench.id, 2000, [new ExerciseSet(8, 100)], WeightUnit.LBS, today.minusDays(3)));
+        const entries = await firstValue(env.repository.observeProgressForExercise(bench.id));
+        expect(entries.map((entry) => entry.date.toString())).toEqual(['2026-10-01', '2026-10-04']);
+        expect((await env.repository.getLatestProgress(bench.id))?.date.toString()).toBe('2026-10-04');
+        const summaries = await firstValue(env.repository.observeProgressSummaries());
+        expect(summaries.get(bench.id)?.lastDate?.toString()).toBe('2026-10-04');
+        const sparklines = await firstValue(env.repository.observeSparklines());
+        expect(sparklines.get(bench.id)?.map((point) => point.maxWeight)).toEqual([100, 110]);
+    });
+
+    // P2: the day's outcome follows what is still logged for the routine.
+    it('downgrades, then removes, a routine\'s outcome as its logged exercises are deleted', async () =>
+    {
+        const bench = await saveExercise('Bench');
+        const fly = await saveExercise('Fly');
+        const routine = await saveRoutine('Push', [bench], [fly]);
+        const other = await saveRoutine('Pull', [await saveExercise('Row')]);
+        const first = await env.repository.recordProgress(logged(bench.id, routine.id, 1000));
+        const second = await env.repository.recordProgress(logged(fly.id, routine.id, 2000));
+        await env.repository.recordCompletion(today, null, routine.id, 'Push', CompletionStatus.COMPLETED);
+        await env.repository.recordCompletion(today, null, other.id, 'Pull', CompletionStatus.SKIPPED);
+        const statuses = async () : Promise<string[]> => (await env.repository.getCompletionsForDate(today)).map((completion) => `${completion.routineName}:${completion.status.storageKey}`).sort();
+        await env.repository.deleteProgressEntry(first);
+        expect(await statuses()).toEqual(['Pull:skipped', 'Push:partial']);
+        await env.repository.deleteProgressEntry(second);
+        expect(await statuses()).toEqual(['Pull:skipped']);
+    });
+
+    // D3: a restore used to stamp every completion with the time of the restore.
+    it('keeps the time a workout was finished through a backup and restore', async () =>
+    {
+        const routine = await saveRoutine('Push', [await saveExercise('Bench')]);
+        await env.repository.recordCompletion(today, null, routine.id, 'Push', CompletionStatus.COMPLETED);
+        const finishedAt = (await env.repository.getAllCompletions())[0].completedAt;
+        const text = BackupCodec.encode({
+            exportedAt: 1,
+            exercises: await env.repository.getAllExercises(),
+            routines: await env.repository.getAllRoutines(),
+            schedules: [],
+            completions: await env.repository.getAllCompletions(),
+            progress: []
+        });
+        env.clock.advance(86_400_000);
+        const data = BackupCodec.decode(text, today);
+        await env.repository.deleteEverything();
+        await env.repository.restoreEverything(data.exercises, data.routines, data.schedules, data.completions, data.progress);
+        expect((await env.repository.getAllCompletions()).map((completion) => completion.completedAt)).toEqual([finishedAt]);
     });
 });
 
@@ -708,6 +930,121 @@ describe('Shared schedule sync', () =>
         expect(updated.days[3][0].slots[0].primary.id).toBe(mine.days[3][0].slots[0].primary.id);
         expect(await recipient.repository.getAllExercises()).toHaveLength(3);
         await expectUniqueSyncIds(recipient.repository);
+    });
+
+    // S2: a code without ids repeats an exercise in every routine that uses it; it is still one exercise.
+    it('imports an exercise that a code without ids uses in two routines as one row, and finds the same code up to date', async () =>
+    {
+        const plan = await buildSenderPlan();
+        const legacy = withoutSyncIds(decodeSchedule(await senderCode(plan.id)).schedule);
+        const importedId = await recipient.repository.importSchedule(legacy, { activate: true });
+        expect((await recipient.repository.getAllExercises()).map((exercise) => exercise.name)).toEqual(['Bench', 'Row']);
+        const imported = (await recipient.repository.getSchedule(importedId)) as Schedule;
+        expect(imported.days[3][0].slots[0].primary.id).toBe(imported.days[0][0].slots[1].primary.id);
+        expect(isUpToDate(await recipient.repository.updateSharedSchedule(importedId, legacy))).toBe(true);
+        expect(((await recipient.repository.getSchedule(importedId)) as Schedule).days[3][0].slots.map((slot) => slot.primary.name)).toEqual(['Row']);
+        await expectUniqueSyncIds(recipient.repository);
+    });
+
+    it('keeps two identical exercises without ids apart inside one routine', async () =>
+    {
+        const twin = Exercise.uniform({ name: 'Curl', sets: 3, value: 10, weight: 20 });
+        const id = await recipient.repository.importRoutine(new Routine({ name: 'Arms', slots: [RoutineSlot.single(twin), RoutineSlot.single(twin)] }));
+        const stored = (await recipient.repository.getRoutine(id)) as Routine;
+        expect(new Set(stored.slots.map((slot) => slot.primary.id)).size).toBe(2);
+    });
+
+    // S2: what importing a code without ids used to leave behind, one Row for Push and another for Back.
+    it('leaves a routine alone when it already holds the exercise as a separate row', async () =>
+    {
+        const plan = await buildSenderPlan();
+        const mine = await buildRecipientPlan();
+        const back = mine.days[3][0];
+        const secondRow = await recipient.repository.saveExercise(Exercise.uniform({ name: 'Row', sets: 3, value: 8, weight: 80 }));
+        await recipient.repository.saveRoutine(back.copy({ slots: [RoutineSlot.single(((await recipient.repository.getExercise(secondRow)) as Exercise))] }));
+        const legacy = withoutSyncIds(decodeSchedule(await senderCode(plan.id)).schedule);
+        expect(isUpToDate(await recipient.repository.updateSharedSchedule(mine.id, legacy))).toBe(true);
+        const updated = (await recipient.repository.getSchedule(mine.id)) as Schedule;
+        expect(updated.days[3][0].slots.map((slot) => slot.primary.id)).toEqual([secondRow]);
+        expect(await recipient.repository.getAllExercises()).toHaveLength(3);
+    });
+
+    // S3: only the ids adopted in an update are taken away from other rows.
+    it('keeps another plan from the same sender linked when an update pairs one of the recipient\'s own exercises', async () =>
+    {
+        const push = await saveRoutine('Push', [await saveExercise('Bench')], [await saveExercise('Row', 80)]);
+        const planA = await env.repository.saveSchedule(new Schedule({ name: 'A', isActive: true, startDate: today, days: weekOf(push) }));
+        const planB = await env.repository.saveSchedule(new Schedule({ name: 'B', startDate: today, days: [[], [push], [], [], [], [], []] }));
+        const shared = async (planId : number) : Promise<Schedule> => decodeSchedule(await senderCode(planId)).schedule;
+        const aId = await recipient.repository.importSchedule(await shared(planA), { activate: true });
+        const bId = await recipient.repository.importSchedule(await shared(planB), { activate: false });
+
+        // The recipient adds a Curl of their own to A's Push, and then the sender adds one too.
+        const myCurl = (await recipient.repository.getExercise(await recipient.repository.saveExercise(Exercise.uniform({ name: 'Curl', sets: 3, value: 10, weight: 20 })))) as Exercise;
+        const aPush = ((await recipient.repository.getSchedule(aId)) as Schedule).days[0][0];
+        await recipient.repository.saveRoutine(aPush.copy({ slots: [...aPush.slots, RoutineSlot.single(myCurl)] }));
+        const curl = (await env.repository.getExercise((await saveExercise('Curl', 25)).id)) as Exercise;
+        await env.repository.saveRoutine(push.copy({ slots: [...push.slots, RoutineSlot.single(curl)] }));
+
+        expect((await recipient.repository.updateSharedSchedule(aId, await shared(planA))).newlyLinked).toBe(true);
+        const bPush = ((await recipient.repository.getSchedule(bId)) as Schedule).days[1][0];
+        expect(bPush.syncId).toBe(push.syncId);
+        expect(bPush.slots.map((slot) => slot.primary.syncId)).toEqual(push.slots.map((slot) => slot.primary.syncId));
+
+        await recipient.repository.updateSharedSchedule(bId, await shared(planB));
+        const names = async (scheduleId : number, day : number) : Promise<string[]> => ((await recipient.repository.getSchedule(scheduleId)) as Schedule).days[day][0].slots.map((slot) => slot.primary.name);
+        expect(await names(bId, 1)).toEqual(['Bench', 'Row', 'Curl']);
+        expect(await names(aId, 0)).toEqual(['Bench', 'Row', 'Curl']);
+        expect(await recipient.repository.getAllRoutines()).toHaveLength(2);
+    });
+
+    // S4: updating a schedule other than the linked copy must not reach into the linked copy.
+    it('gives a picked schedule its own rows and leaves the former linked copy as it was', async () =>
+    {
+        const plan = await buildSenderPlan();
+        const shared = decodeSchedule(await senderCode(plan.id));
+        const linkedId = await recipient.repository.importSchedule(shared.schedule, { activate: true });
+        const myBench = ((await recipient.repository.getSchedule(linkedId)) as Schedule).days[0][0].slots[0].primary;
+        await recipient.repository.saveExercise(myBench.copy({ name: 'My bench', restSeconds: 200 }));
+        const otherId = await recipient.repository.saveSchedule(new Schedule({ name: 'Other', startDate: today }));
+
+        expect((await recipient.repository.updateSharedSchedule(otherId, shared.schedule)).newlyLinked).toBe(true);
+        const other = (await recipient.repository.getSchedule(otherId)) as Schedule;
+        const former = (await recipient.repository.getSchedule(linkedId)) as Schedule;
+        expect(former.days[0][0].slots[0].primary).toMatchObject({ id: myBench.id, name: 'My bench', restSeconds: 200 });
+        expect(other.days[0][0].id).not.toBe(former.days[0][0].id);
+        expect(other.days[0][0].slots.map((slot) => slot.primary.name)).toEqual(['Bench', 'Row']);
+        expect(other.days[0][0].slots[0].primary.id).not.toBe(myBench.id);
+        expect(other.days[3][0].slots[0].primary.id).toBe(other.days[0][0].slots[1].primary.id);
+        expect((await recipient.repository.findScheduleBySyncId(plan.syncId))?.id).toBe(otherId);
+        expect(former.syncId).not.toBe(plan.syncId);
+        expect(await recipient.repository.isFirstScheduleUpdate(linkedId, shared.schedule)).toBe(true);
+        await expectUniqueSyncIds(recipient.repository);
+    });
+
+    // S7: the Flutter format carries no dates, so its decoded start is a placeholder.
+    it('keeps the recipient\'s dates when updating from a code that carries none', async () =>
+    {
+        const mine = await buildRecipientPlan();
+        await recipient.repository.saveSchedule(mine.copy({ startDate: today.minusDays(30), endDate: today.plusDays(60) }));
+        const sets = [[8, 100], [8, 100], [8, 100]];
+        const legacyCode = JSON.stringify({
+            n: 'Plan',
+            r: [{ n: 'Push', e: [{ n: 'Bench', s: sets }, { n: 'Row', s: sets }, { n: 'Fly', s: sets }] }, { n: 'Back', e: [{ n: 'Row', s: sets }] }],
+            w: [0, -1, -1, 1, -1, -1, -1]
+        });
+        const payload = ShareCodec.decode(legacyCode, today.plusDays(5));
+        if (payload.kind !== 'schedule')
+        {
+            throw new Error('Expected a schedule payload');
+        }
+        expect(payload.dated).toBe(false);
+        const summary = await recipient.repository.updateSharedSchedule(mine.id, payload.schedule, { dated: payload.dated });
+        expect(summary).toMatchObject({ exercisesAdded: 1, detailsChanged: false });
+        const updated = (await recipient.repository.getSchedule(mine.id)) as Schedule;
+        expect(updated.startDate).toEqual(today.minusDays(30));
+        expect(updated.endDate).toEqual(today.plusDays(60));
+        expect(updated.days[0][0].slots.map((slot) => slot.primary.name)).toEqual(['Bench', 'Row', 'Fly']);
     });
 
     it('finds a plan shared back to the phone it came from already up to date', async () =>

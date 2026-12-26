@@ -106,7 +106,8 @@ export function setsSummary(exercise : Exercise) : string
     const showWeight = exercise.hasWeight;
     const format = (value : number) : string => metricValue(exercise.metric, value, exercise.distanceUnit);
     const first = sets[0];
-    if (exercise.uniformSets || sets.every((set) => set.value === first.value && set.weight === first.weight))
+    // The sets themselves decide, not the exercise's uniform flag: defaults carried over from a workout can differ per set while an older database still has the flag on.
+    if (sets.every((set) => set.value === first.value && set.weight === first.weight))
     {
         const base = `${sets.length} sets × ${format(first.value)}`;
         return showWeight ? `${base} · ${weight(first.weight, exercise.weightUnit)}` : base;

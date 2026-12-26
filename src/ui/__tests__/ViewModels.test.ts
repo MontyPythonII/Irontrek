@@ -459,6 +459,60 @@ describe('Sharing', () =>
         expect((await env.repository.getAllSchedules()).map((schedule) => schedule.name)).toEqual(['Summer block']);
         expect(await env.repository.getAllExercises()).toHaveLength(1);
     });
+
+    function routineCode(name : string) : string
+    {
+        return ShareCodec.encodeRoutine(new Routine({ name, slots: [RoutineSlot.single(Exercise.uniform({ name: 'Squat', sets: 3, value: 8, weight: 100 }))] }));
+    }
+
+    // S9: a failure used to be stored as the result, which showed it as a success and disabled the button for good.
+    it('keeps a failed update apart from a finished one and lets it be tried again', async () =>
+    {
+        const planId = await env.repository.saveSchedule(new Schedule({ name: 'Plan', startDate: today, days: [[await saveRoutine('Legs', [await saveExercise('Squat')])], [], [], [], [], [], []] }));
+        const code = ShareCodec.encodeSchedule(new Schedule({ name: 'Plan', startDate: today, days: [[new Routine({ name: 'Legs', slots: [RoutineSlot.single(Exercise.uniform({ name: 'Squat', sets: 3, value: 8, weight: 100 }))] })], [], [], [], [], [], []] }));
+        const importer = new ImportViewModel(env.repository, code, () => today);
+        await until(() => importer.current, (value) => value.target != null);
+        await env.repository.deleteSchedule(planId, false);
+
+        await importer.import();
+        expect(importer.current).toMatchObject({ importing: false, importedMessage: null, importError: 'Update failed: Schedule not found' });
+        // The schedule it would have updated is gone, so the next attempt imports the plan as new.
+        expect(importer.current.target).toBeNull();
+        await importer.import();
+        expect(importer.current).toMatchObject({ importError: null, importedMessage: 'Imported schedule "Plan"' });
+        expect(await env.repository.getAllSchedules()).toHaveLength(1);
+    });
+
+    // S10: the outcome belongs to the code that was imported, not to whatever the field holds when the write finishes.
+    it('does not show an import\'s result against a code entered while it was being saved', async () =>
+    {
+        const importer = new ImportViewModel(env.repository, routineCode('One'), () => today);
+        await until(() => importer.current, (value) => value.payload != null);
+        const saving = importer.import();
+        importer.setCode(routineCode('Two'));
+        await saving;
+        expect(importer.current).toMatchObject({ importing: false, importedMessage: null, importError: null });
+
+        await until(() => importer.current, (value) => value.payload != null);
+        await importer.import();
+        expect(importer.current.importedMessage).toBe('Imported routine "Two"');
+        // A code that is in is not imported a second time.
+        await importer.import();
+        expect((await env.repository.getAllRoutines()).map((routine) => routine.name).sort()).toEqual(['One', 'Two']);
+    });
+
+    it('passes on that a code carries no dates, so the copy keeps its own', async () =>
+    {
+        const legs = await saveRoutine('Legs', [await saveExercise('Squat')]);
+        const planId = await env.repository.saveSchedule(new Schedule({ name: 'Plan', startDate: today.minusDays(20), endDate: today.plusDays(20), days: [[legs], [], [], [], [], [], []] }));
+        const legacy = JSON.stringify({ n: 'Plan', r: [{ n: 'Legs', e: [{ n: 'Squat', s: [[8, 100], [8, 100], [8, 100]] }, { n: 'Lunge', s: [[10, 40]] }] }], w: [0] });
+        const importer = new ImportViewModel(env.repository, legacy, () => today);
+        await until(() => importer.current, (value) => value.target != null);
+        await importer.import();
+        expect(importer.current.importedMessage).toBe('Updated "Plan": 1 exercise added, 1 routine updated');
+        const updated = (await env.repository.getSchedule(planId)) as Schedule;
+        expect([updated.startDate.toString(), updated.endDate?.toString()]).toEqual([today.minusDays(20).toString(), today.plusDays(20).toString()]);
+    });
 });
 
 describe('ScheduleListViewModel', () =>
@@ -513,7 +567,7 @@ describe('Progress view models', () =>
         const alpha = new Exercise({ id: 1, name: 'alpha' });
         const beta = new Exercise({ id: 2, name: 'Beta' });
         const gamma = new Exercise({ id: 3, name: 'Gamma' });
-        const summaries = new Map<number, ProgressSummary>([[3, { exerciseId: 3, sessionCount: 2, lastCompletedAt: 500 }]]);
+        const summaries = new Map<number, ProgressSummary>([[3, { exerciseId: 3, sessionCount: 2, lastCompletedAt: 500, lastDate: today }]]);
         const sparklines = new Map<number, SparklinePoint[]>([[3, [{ completedAt: 100, maxWeight: 100 }, { completedAt: 500, maxWeight: 110 }]]]);
         const cards = buildProgressCards([beta, gamma, alpha], summaries, sparklines);
         expect(cards.map((card) => card.exercise.name)).toEqual(['Gamma', 'alpha', 'Beta']);

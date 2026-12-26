@@ -5,6 +5,7 @@ import { Routine, RoutineSlot } from '../../domain/model/Routine';
 import { Schedule } from '../../domain/model/Schedule';
 import { ProgressEntry, WorkoutCompletion } from '../../domain/model/Tracking';
 import { CompletionStatus, DistanceUnit, ExerciseMetric, WeightUnit } from '../../domain/model/Units';
+import * as BackupCodec from '../share/BackupCodec';
 import { base64UrlDecode, base64UrlEncode, utf8Decode, utf8Encode } from '../share/Bytes';
 import * as ShareCodec from '../share/ShareCodec';
 import { SharePayload, ShareCodecError } from '../share/ShareCodec';
@@ -131,6 +132,36 @@ describe('ShareCodec', () =>
         expect(() => ShareCodec.decode('{not json')).toThrow('This is not a valid share code.');
         const truncated = ShareCodec.encodeRoutine(push).slice(0, -8);
         expect(() => ShareCodec.decode(truncated)).toThrow(ShareCodecError);
+    });
+
+    // S5: a backup file has a top-level "routines" list, which used to read as a legacy schedule with nothing in it.
+    it('refuses a backup file and anything else that only looks like a legacy schedule', () =>
+    {
+        const backup = BackupCodec.encode({ exportedAt: 1, exercises: [bench], routines: [push], schedules: [], completions: [], progress: [] });
+        expect(() => ShareCodec.decode(backup)).toThrow('This is a backup file, not a share code. Restore it from Settings.');
+        expect(() => ShareCodec.decode('{"routines":{"a":1}}')).toThrow('This share code does not contain a routine or schedule.');
+        expect(() => ShareCodec.decode('{"n":"Empty","r":[]}')).toThrow('This share code does not contain a routine or schedule.');
+    });
+
+    // S7: only a code that carries a start date can tell the recipient when the plan runs.
+    it('says whether a schedule code carries dates', () =>
+    {
+        const dated = ShareCodec.decode(ShareCodec.encodeSchedule(new Schedule({ name: 'Block', startDate: LocalDate.of(2026, 10, 5), days: [[push], [], [], [], [], [], []] })));
+        expect(dated).toMatchObject({ kind: 'schedule', dated: true });
+        const legacy = ShareCodec.decode('{"n":"Old","r":[{"n":"A","e":[]}],"w":[0]}', LocalDate.of(2026, 10, 9));
+        expect(legacy).toMatchObject({ kind: 'schedule', dated: false });
+        expect(asSchedule(legacy).startDate.toString()).toBe('2026-10-09');
+        const stripped = ShareCodec.decode(codeFor('{"v":2,"type":"schedule","schedule":{"name":"Bare","routines":[],"week":[]}}'));
+        expect(stripped).toMatchObject({ kind: 'schedule', dated: false });
+    });
+
+    // S8: every routine in a decoded code has id 0, so counting by id saw one routine.
+    it('counts the distinct routines of a decoded schedule', () =>
+    {
+        const code = ShareCodec.encodeSchedule(new Schedule({ name: 'Block', startDate: LocalDate.of(2026, 10, 5), days: [[], [push], [pull], [], [push, pull], [], []] }));
+        expect(asSchedule(ShareCodec.decode(code)).allRoutines.map((routine) => routine.name)).toEqual(['Push', 'Pull']);
+        const stored = new Schedule({ name: 'Stored', startDate: LocalDate.of(2026, 10, 5), days: [[push], [push.copy({ description: 'Same row, loaded twice' })], [], [], [], [], []] });
+        expect(stored.allRoutines).toHaveLength(1);
     });
 
     it('carries a suggested rep range and leaves it out when there is none', () =>

@@ -52,6 +52,12 @@ export class Stopwatch
     }
 }
 
+// What a clock had reached by a moment earlier than now, for a workout or exercise that is being closed late. The clock may have gone on running past that moment, so the reading is capped at the time between the start and the moment.
+export function readingAt(clock : Stopwatch, startedAt : number, moment : number) : number
+{
+    return Math.max(Math.min(clock.totalSeconds(moment), Math.floor((moment - startedAt) / MILLIS_PER_SECOND)), 0);
+}
+
 // The time a set gets when it is marked done. A set being marked done again keeps its first time once the workout has moved on past it (a later set was done, or its exercise was already completed): that is a correction of what was logged, not a new performance. Without that it is stamped now, which is what puts right a set that was ticked off too early.
 export function stampFor(previous : number | null, others : readonly (number | null)[], exerciseFinishedAt : number | null, now : number) : number
 {
@@ -126,6 +132,31 @@ export function movedEnd(startedAt : number | null, durationSeconds : number | n
     const span = Math.floor((chosen - startedAt) / MILLIS_PER_SECOND);
     const length = chosen < completedAt ? durationSeconds : durationSeconds + Math.round((chosen - completedAt) / MILLIS_PER_SECOND);
     return { completedAt: chosen, durationSeconds: Math.max(Math.min(length, span), 0) };
+}
+
+/*
+ * LoggedSpan
+ * When a workout began and ended and how long that was, read off what was logged in it.
+ */
+export interface LoggedSpan
+{
+    readonly startedAt : number;
+    readonly completedAt : number;
+    readonly durationSeconds : number;
+}
+
+// The span of a workout that was never marked finished, from its logged exercises: from the first exercise being started (or the first set, where the start was not kept) to the last set being marked done. The workout's own clock is gone by the time this is needed, so the length is the whole span, pauses included. Null when nothing in it carries a time.
+export function loggedSpan(entries : readonly { readonly startedAt : number | null; readonly sets : readonly ExerciseSet[] }[]) : LoggedSpan | null
+{
+    const setTimes = entries.flatMap((entry) => entry.sets.filter((set) => !set.skipped && set.completedAt != null).map((set) => set.completedAt as number));
+    if (setTimes.length === 0)
+    {
+        return null;
+    }
+    const starts = entries.map((entry) => entry.startedAt).filter((time) : time is number => time != null);
+    const completedAt = Math.max(...setTimes);
+    const startedAt = Math.min(...starts, ...setTimes);
+    return { startedAt, completedAt, durationSeconds: Math.max(Math.round((completedAt - startedAt) / MILLIS_PER_SECOND), 0) };
 }
 
 // When the exercise counts as completed. Completing it again after it was reopened keeps the first time unless a set was done since, so fixing a typo an hour later does not move the exercise in the day's history.

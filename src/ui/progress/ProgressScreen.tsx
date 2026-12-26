@@ -16,9 +16,10 @@ import { withAlpha } from '../theme/ColorMath';
 import { useAppTheme } from '../theme/AppTheme';
 import { AppIcons } from '../theme/Icons';
 import { Sparkline } from './charts/Charts';
+import { InsightsTab } from './InsightsTab';
 import { initialProgressGridState, initialWorkoutLogState, ProgressCard, ProgressGridViewModel, WorkoutLogUiState, WorkoutLogViewModel } from './ProgressViewModels';
 
-const TABS = ['Calendar', 'Exercises'] as const;
+const TABS = ['Calendar', 'Exercises', 'Insights'] as const;
 const VIEW_OPTIONS : SegmentOption<boolean>[] = [{ value: false, label: 'Month', key: 'month' }, { value: true, label: 'Week', key: 'week' }];
 const GRID_MIN_CELL = 160;
 const GRID_GAP = 10;
@@ -26,7 +27,7 @@ const GRID_PADDING = 16;
 
 /*
  * ProgressScreen
- * Two tabs: the workout calendar (month or week) and the per-exercise progress grid.
+ * Three tabs: the workout calendar (month or week), the per-exercise progress grid, and the insights drawn from workout times and muscle groups.
  */
 export function ProgressScreen() : React.JSX.Element
 {
@@ -34,7 +35,9 @@ export function ProgressScreen() : React.JSX.Element
     return (
         <ScreenScaffold title="Progress" testID="progressScreen">
             <TabRow tabs={TABS} selectedIndex={tab} onSelect={setTab} testIDPrefix="progressTab" />
-            {tab === 0 ? <WorkoutLogTab /> : <ProgressGridTab />}
+            {tab === 0 ? <WorkoutLogTab /> : null}
+            {tab === 1 ? <ProgressGridTab /> : null}
+            {tab === 2 ? <InsightsTab /> : null}
         </ScreenScaffold>
     );
 }
@@ -309,7 +312,7 @@ function ProgressGridCard({ card, today, onPress } : { card : ProgressCard; toda
                     </View>
                     <View style={styles.row}>
                         {card.peakWeight != null ? (
-                            <Text variant="labelLarge" numberOfLines={1} style={[styles.shrink, { color: theme.colors.primary }]}>{`PR ${Formatters.weight(card.peakWeight, card.exercise.weightUnit)}`}</Text>
+                            <Text variant="labelLarge" numberOfLines={1} style={[styles.shrink, { color: theme.colors.primary }]}>{`PR ${Formatters.load(card.peakWeight, card.exercise.weightUnit, card.exercise.bodyweight)}`}</Text>
                         ) : null}
                         {card.percentChange != null ? (
                             <View style={styles.changeBadge}>

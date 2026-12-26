@@ -1,12 +1,13 @@
 import React, { ReactNode, useState } from 'react';
 import { ScrollView, StyleSheet, View } from 'react-native';
 import { Button, Dialog, Portal, Text, TextInput } from 'react-native-paper';
-import { MINUTES_DIGITS, minutesField, SECONDS_DIGITS, secondsField, secondsFromFields } from '../../domain/logic/Durations';
+import { ClockFields, clockFields, ClockTime, clockTime, MINUTES_DIGITS, minutesField, SECONDS_DIGITS, secondsField, secondsFromFields } from '../../domain/logic/Durations';
 import { useAppTheme } from '../theme/AppTheme';
+import { SegmentedRow, SegmentOption } from './Forms';
 
 /*
  * Dialogs
- * Shared dialogs: destructive confirmations, a minutes/seconds duration picker, and a single-line text prompt. Each is mounted only while open, so its local state starts fresh every time.
+ * Shared dialogs: destructive confirmations, a minutes/seconds duration picker, a time-of-day picker, and a single-line text prompt. Each is mounted only while open, so its local state starts fresh every time.
  */
 
 interface AppDialogProps
@@ -140,6 +141,76 @@ export function DurationPickerDialog({ title, description, initialSeconds, allow
     );
 }
 
+const HALF_DAY_OPTIONS : SegmentOption<boolean>[] = [{ value: false, label: 'AM', key: 'am' }, { value: true, label: 'PM', key: 'pm' }];
+const CLOCK_DIGITS : number = 2;
+
+interface TimeOfDayDialogProps
+{
+    title : string;
+    description : string;
+    initialMillis : number;
+    // Says whether a time can be used, by returning why not; null accepts it and should close the dialog.
+    onConfirm : (time : ClockTime) => string | null;
+    onDismiss : () => void;
+}
+
+// Picks a time of day as hour, minute and AM or PM. The caller decides whether the time fits and its reason for refusing one is shown under the fields, so the dialog stays open with what was typed.
+export function TimeOfDayDialog({ title, description, initialMillis, onConfirm, onDismiss } : TimeOfDayDialogProps) : React.JSX.Element
+{
+    const theme = useAppTheme();
+    const [fields, setFields] = useState<ClockFields>(() => clockFields(initialMillis));
+    const [problem, setProblem] = useState<string | null>(null);
+    const change = (changes : Partial<ClockFields>) : void =>
+    {
+        setFields((current) => ({ ...current, ...changes }));
+        setProblem(null);
+    };
+    const save = () : void =>
+    {
+        const time = clockTime(fields);
+        setProblem(time == null ? 'Enter a time such as 6:45.' : onConfirm(time));
+    };
+
+    return (
+        <AppDialog
+            title={title}
+            onDismiss={onDismiss}
+            testID="timeDialog"
+            actions={(
+                <>
+                    <Button onPress={onDismiss} testID="timeCancel">Cancel</Button>
+                    <Button onPress={save} testID="timeSave">Save</Button>
+                </>
+            )}
+        >
+            <Text variant="bodyMedium" style={{ color: theme.colors.onSurfaceVariant }}>{description}</Text>
+            <View style={styles.durationRow}>
+                <TextInput
+                    mode="outlined"
+                    label="Hour"
+                    value={fields.hour}
+                    onChangeText={(text) => change({ hour: digitsOnly(text, CLOCK_DIGITS) })}
+                    keyboardType="number-pad"
+                    style={styles.flex}
+                    testID="timeHour"
+                />
+                <Text variant="headlineSmall" style={styles.durationColon}>:</Text>
+                <TextInput
+                    mode="outlined"
+                    label="Min"
+                    value={fields.minute}
+                    onChangeText={(text) => change({ minute: digitsOnly(text, CLOCK_DIGITS) })}
+                    keyboardType="number-pad"
+                    style={styles.flex}
+                    testID="timeMinute"
+                />
+            </View>
+            <SegmentedRow options={HALF_DAY_OPTIONS} selected={fields.pm} onSelect={(pm) => change({ pm })} style={styles.halfDay} testIDPrefix="timeHalf" />
+            {problem != null ? <Text variant="bodySmall" style={[styles.problem, { color: theme.colors.error }]} testID="timeProblem">{problem}</Text> : null}
+        </AppDialog>
+    );
+}
+
 interface TextPromptDialogProps
 {
     title : string;
@@ -186,5 +257,7 @@ const styles = StyleSheet.create({
     flex: { flex: 1 },
     scrollArea: { paddingHorizontal: 0, maxHeight: 420 },
     durationRow: { flexDirection: 'row', alignItems: 'center', marginTop: 16 },
-    durationColon: { width: 24, textAlign: 'center' }
+    durationColon: { width: 24, textAlign: 'center' },
+    halfDay: { marginTop: 12 },
+    problem: { marginTop: 10 }
 });

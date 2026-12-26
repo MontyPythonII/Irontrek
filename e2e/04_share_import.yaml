@@ -6,6 +6,11 @@ name: Share and import
 - runFlow: subflows/load_sample.yaml
 - tapOn:
     id: "tab-Routines"
+# The list is alphabetical, so Push Day is near its end and can be below the fold.
+- scrollUntilVisible:
+    element:
+      id: "routineMenu-Push Day"
+    direction: DOWN
 - tapOn:
     id: "routineMenu-Push Day"
 - tapOn:
@@ -34,8 +39,10 @@ name: Share and import
 
 - tapOn:
     id: "tab-Routines"
-# The import adds a second Push Day next to the original five routines.
-- assertVisible: "6 ROUTINES"
+# The import adds a second Push Day next to the original five routines. The count heads the list, which is still scrolled down to Push Day from the share above.
+- scrollUntilVisible:
+    element: "6 ROUTINES"
+    direction: UP
 
 # Sharing a schedule leaves progress out until it is switched on.
 - tapOn:

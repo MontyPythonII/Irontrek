@@ -6,7 +6,7 @@ import { LocalDate } from '../../domain/model/LocalDate';
 import { MuscleGroup } from '../../domain/model/MuscleGroup';
 import { Routine, RoutineSlot } from '../../domain/model/Routine';
 import { Schedule } from '../../domain/model/Schedule';
-import { ProgressEntry, ProgressSummary, ScheduleHistory, SparklinePoint, UNTIMED, WorkoutCompletion, WorkoutTimes } from '../../domain/model/Tracking';
+import { MuscleSetCount, ProgressEntry, ProgressSummary, ScheduleHistory, SparklinePoint, UNTIMED, WorkoutCompletion, WorkoutTimes } from '../../domain/model/Tracking';
 import { CompletionStatus, DistanceUnit, WeightUnit } from '../../domain/model/Units';
 import { AppDatabase } from '../db/AppDatabase';
 import {
@@ -91,17 +91,6 @@ function sameValues(sets : readonly ExerciseSet[]) : boolean
 {
     const working = sets.filter((set) => !set.warmup);
     return working.every((set) => set.value === working[0].value && set.weight === working[0].weight);
-}
-
-/*
- * MuscleSetCount
- * How many working sets of one exercise were performed on one day, with the muscle groups the exercise is tagged with now.
- */
-export interface MuscleSetCount
-{
-    readonly date : LocalDate;
-    readonly groups : readonly MuscleGroup[];
-    readonly sets : number;
 }
 
 interface MuscleSetRow

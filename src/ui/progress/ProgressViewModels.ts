@@ -1,13 +1,18 @@
-import { combineObservables, Observable } from '../../data/Observable';
+import { combineObservables, distinctObservable, mapObservable, Observable, switchMapObservable } from '../../data/Observable';
 import { WorkoutRepository } from '../../data/repository/WorkoutRepository';
 import { SettingsRepository } from '../../data/settings/SettingsRepository';
 import * as DayStatus from '../../domain/logic/DayStatus';
+import { ClockTime } from '../../domain/logic/Durations';
 import * as ProgressStats from '../../domain/logic/ProgressStats';
+import * as TimeInsights from '../../domain/logic/TimeInsights';
+import { MuscleSets, RoutineTime, WeekTime } from '../../domain/logic/TimeInsights';
+import * as WorkoutTiming from '../../domain/logic/WorkoutTiming';
+import { MovedEnd } from '../../domain/logic/WorkoutTiming';
 import { Exercise } from '../../domain/model/Exercise';
 import { LocalDate } from '../../domain/model/LocalDate';
 import { Routine } from '../../domain/model/Routine';
 import { Schedule } from '../../domain/model/Schedule';
-import { ProgressEntry, ProgressSummary, SparklinePoint, WorkoutCompletion } from '../../domain/model/Tracking';
+import { ProgressEntry, ProgressSummary, SparklinePoint, UNTIMED, WorkoutCompletion } from '../../domain/model/Tracking';
 import { CompletionStatus } from '../../domain/model/Units';
 import { Disposable } from '../common/AppContext';
 
@@ -168,8 +173,18 @@ export class ProgressGridViewModel implements Disposable
 }
 
 /*
+ * RestPoint
+ * The average rest between the sets of one session, for the sessions whose sets carry times.
+ */
+export interface RestPoint
+{
+    date : LocalDate;
+    seconds : number;
+}
+
+/*
  * ExerciseProgressUiState
- * An exercise with the session history that can share its charts, normalised into its current units. otherMetricCount is how many sessions were left out because they were logged before the exercise's metric was changed.
+ * An exercise with the session history that can share its charts, normalised into its current units. otherMetricCount is how many sessions were left out because they were logged before the exercise's metric was changed. rests has one point per session that was timed.
  */
 export interface ExerciseProgressUiState
 {
@@ -177,26 +192,39 @@ export interface ExerciseProgressUiState
     exercise : Exercise | null;
     entries : ProgressEntry[];
     otherMetricCount : number;
+    rests : RestPoint[];
 }
 
 export function initialExerciseProgressState() : ExerciseProgressUiState
 {
-    return { loading: true, exercise: null, entries: [], otherMetricCount: 0 };
+    return { loading: true, exercise: null, entries: [], otherMetricCount: 0, rests: [] };
 }
 
-// A session keeps the metric it was logged in. Only sessions in the exercise's current metric are charted: 200 reps logged before a switch to time would otherwise be drawn, and reported as a record, as 3:20.
-export function buildExerciseProgress(exercise : Exercise | null, entries : readonly ProgressEntry[]) : ExerciseProgressUiState
+// Average rest per session. neighbourTimes holds, by day, when sets of other exercises were marked done, so an exercise trained in a superset is rested from its partner's set and not from its own previous one.
+export function buildRestPoints(entries : readonly ProgressEntry[], neighbourTimes : ReadonlyMap<string, readonly number[]>) : RestPoint[]
+{
+    return entries.flatMap((entry) : RestPoint[] =>
+    {
+        const seconds = WorkoutTiming.averageRest(entry.metric, entry.sets, neighbourTimes.get(entry.date.toString()) ?? []);
+        return seconds == null ? [] : [{ date: entry.date, seconds }];
+    });
+}
+
+// A session keeps the metric it was logged in. Only sessions in the exercise's current metric are charted: 200 reps logged before a switch to time would otherwise be drawn, and reported as a record, as 3:20. A session with no working set (everything skipped, or only the warm-ups done) has nothing to chart either and would otherwise be drawn as a drop to zero.
+export function buildExerciseProgress(exercise : Exercise | null, entries : readonly ProgressEntry[], neighbourTimes : ReadonlyMap<string, readonly number[]> = new Map()) : ExerciseProgressUiState
 {
     if (exercise == null)
     {
-        return { loading: false, exercise: null, entries: [], otherMetricCount: 0 };
+        return { loading: false, exercise: null, entries: [], otherMetricCount: 0, rests: [] };
     }
     const comparable = entries.filter((entry) => entry.metric === exercise.metric);
+    const charted = ProgressStats.withWork(comparable);
     return {
         loading: false,
         exercise,
-        entries: ProgressStats.normalise(comparable, exercise.weightUnit, exercise.distanceUnit),
-        otherMetricCount: entries.length - comparable.length
+        entries: ProgressStats.normalise(charted, exercise.weightUnit, exercise.distanceUnit),
+        otherMetricCount: entries.length - comparable.length,
+        rests: buildRestPoints(charted, neighbourTimes)
     };
 }
 
@@ -210,7 +238,60 @@ export class ExerciseProgressViewModel implements Disposable
 
     constructor(repository : WorkoutRepository, exerciseId : number)
     {
-        this.uiState = combineObservables([repository.observeExercise(exerciseId), repository.observeProgressForExercise(exerciseId)] as const, buildExerciseProgress);
+        this.uiState = combineObservables(
+            [repository.observeExercise(exerciseId), repository.observeProgressForExercise(exerciseId), repository.observeNeighbourSetTimes(exerciseId)] as const,
+            buildExerciseProgress
+        );
+    }
+
+    dispose() : void
+    {
+    }
+}
+
+/*
+ * InsightsUiState
+ * What the Insights tab shows: training time per week, each routine's workout lengths, and the working sets each muscle group got this week and last.
+ */
+export interface InsightsUiState
+{
+    loading : boolean;
+    today : LocalDate;
+    weeks : WeekTime[];
+    routines : RoutineTime[];
+    muscles : MuscleSets[];
+}
+
+export function initialInsightsState() : InsightsUiState
+{
+    return { loading: true, today: LocalDate.now(), weeks: [], routines: [], muscles: [] };
+}
+
+/*
+ * InsightsViewModel
+ * Feeds the Insights tab from the logged workouts and sets. The weeks are counted from the app's own "today", so they follow the date override and roll over at midnight with the rest of the app.
+ */
+export class InsightsViewModel implements Disposable
+{
+    readonly uiState : Observable<InsightsUiState>;
+
+    constructor(repository : WorkoutRepository, settings : SettingsRepository)
+    {
+        const today = distinctObservable(mapObservable(settings.settings, (value) => value.effectiveDate), (a, b) => a.equals(b));
+        this.uiState = switchMapObservable(today, (date) =>
+        {
+            const window = TimeInsights.muscleWindow(date);
+            return combineObservables(
+                [repository.observeCompletions(), repository.observeMuscleSetCounts(window.from, window.to)] as const,
+                (completions, counts) : InsightsUiState => ({
+                    loading: false,
+                    today: date,
+                    weeks: TimeInsights.weeklyTraining(completions, date),
+                    routines: TimeInsights.routineTimes(completions),
+                    muscles: TimeInsights.weeklyMuscleSets(counts, date)
+                })
+            );
+        });
     }
 
     dispose() : void
@@ -220,26 +301,47 @@ export class ExerciseProgressViewModel implements Disposable
 
 /*
  * LoggedExercise
- * A progress entry joined with the exercise's name for display.
+ * A progress entry joined with what the display needs from elsewhere: the exercise's name, whether its weights are added to bodyweight, and when the day's other sets were marked done (the rest taken in a superset runs from the partner's set).
  */
 export interface LoggedExercise
 {
     entry : ProgressEntry;
     exerciseName : string;
+    bodyweight : boolean;
+    neighbourTimes : readonly number[];
 }
 
 /*
  * RoutineSection
- * One scheduled routine on the detail day with what was logged under it and which slots were not done. completion is the recorded outcome behind status, kept for the workout's start, finish and running time.
+ * One scheduled routine on the detail day with what was logged under it and which slots were not done. completion is the recorded outcome behind status, kept for the workout's start, finish and running time. routineExists is false for a routine that was deleted and is only known from what was logged under it.
  */
 export interface RoutineSection
 {
     routine : Routine;
+    routineExists : boolean;
     status : CompletionStatus | null;
     completion : WorkoutCompletion | null;
     logged : LoggedExercise[];
     notDone : Exercise[];
     adHoc : boolean;
+}
+
+// Whether every slot of the section's routine has something logged under it, which is what makes a workout complete rather than partial.
+export function allSlotsLogged(section : RoutineSection) : boolean
+{
+    const loggedIds = new Set(section.logged.map((item) => item.entry.exerciseId));
+    return section.routine.slots.every((slot) => slot.options.some((option) => loggedIds.has(option.id)));
+}
+
+// A workout can be marked finished after the fact when it was trained on an earlier day and never got an outcome: its session is gone by then, so "Finish workout" can no longer be pressed. Today's workout is finished from the workout itself.
+export function canMarkFinished(section : RoutineSection, date : LocalDate, today : LocalDate) : boolean
+{
+    return section.status == null && section.routineExists && section.logged.length > 0 && date.isBefore(today);
+}
+
+function setTimesOf(entry : ProgressEntry) : number[]
+{
+    return entry.sets.filter((set) => !set.skipped && set.completedAt != null).map((set) => set.completedAt as number);
 }
 
 /*
@@ -292,8 +394,17 @@ function distinctRoutines(routines : readonly Routine[]) : Routine[]
 export function buildDayDetail(inputs : DayDetailInputs) : DayDetailUiState
 {
     const { date, schedule, completions, routines } = inputs;
-    const nameById = new Map(inputs.exercises.map((exercise) => [exercise.id, exercise.name]));
-    const logged = inputs.entries.map((entry) : LoggedExercise => ({ entry, exerciseName: nameById.get(entry.exerciseId) ?? 'Deleted exercise' }));
+    const exerciseById = new Map(inputs.exercises.map((exercise) => [exercise.id, exercise]));
+    const logged = inputs.entries.map((entry) : LoggedExercise =>
+    {
+        const exercise = exerciseById.get(entry.exerciseId);
+        return {
+            entry,
+            exerciseName: exercise?.name ?? 'Deleted exercise',
+            bodyweight: exercise?.bodyweight ?? false,
+            neighbourTimes: inputs.entries.filter((other) => other !== entry).flatMap(setTimesOf)
+        };
+    });
     const scheduled = distinctRoutines(schedule?.routinesFor(date) ?? []);
     const claimed = new Set<number>();
     const claim = (id : number) : boolean =>
@@ -323,7 +434,7 @@ export function buildDayDetail(inputs : DayDetailInputs) : DayDetailUiState
         const notDone = adHoc && status == null
             ? []
             : routine.slots.filter((slot) => !slot.options.some((option) => loggedIds.has(option.id))).map((slot) => slot.primary);
-        sections.push({ routine, status, completion, logged: mine, notDone, adHoc });
+        sections.push({ routine, routineExists: true, status, completion, logged: mine, notDone, adHoc });
     };
 
     scheduled.forEach((routine) => addSection(routine, false));
@@ -358,6 +469,7 @@ export function buildDayDetail(inputs : DayDetailInputs) : DayDetailUiState
         const mine = logged.filter((item) => item.entry.routineId === routineId && claim(item.entry.id));
         sections.push({
             routine: new Routine({ id: routineId, name: completion?.routineName ?? 'Deleted routine' }),
+            routineExists: false,
             status: completion?.status ?? null,
             completion: completion ?? null,
             logged: mine,
@@ -379,7 +491,7 @@ export function buildDayDetail(inputs : DayDetailInputs) : DayDetailUiState
 
 /*
  * DayDetailViewModel
- * Streams one day's plan, completions and logged exercises into routine sections.
+ * Streams one day's plan, completions and logged exercises into routine sections, and puts right what a forgotten "Finish workout" leaves behind: a workout that never got an outcome, or one that got its end time too late.
  */
 export class DayDetailViewModel implements Disposable
 {
@@ -407,5 +519,26 @@ export class DayDetailViewModel implements Disposable
     deleteEntry(entryId : number) : Promise<void>
     {
         return this.repository.deleteProgressEntry(entryId);
+    }
+
+    // Where a finished workout's end lands when it is corrected to a time of day, or null when that time cannot be right (see WorkoutTiming.movedEnd).
+    endAt(completion : WorkoutCompletion, time : ClockTime, now : number) : MovedEnd | null
+    {
+        return WorkoutTiming.movedEnd(completion.startedAt, completion.durationSeconds, completion.completedAt, time.hour, time.minute, now);
+    }
+
+    moveEnd(completion : WorkoutCompletion, moved : MovedEnd) : Promise<void>
+    {
+        return this.repository.updateCompletionEnd(completion.id, moved.completedAt, moved.durationSeconds);
+    }
+
+    // Records the outcome of a workout that was trained but never marked finished. It is complete when nothing of the routine was left undone, and its start, end and length are read off the logged sets, since the workout's own clock went with its session.
+    markFinished(section : RoutineSection, scheduleId : number | null) : Promise<void>
+    {
+        const span = WorkoutTiming.loggedSpan(section.logged.map((item) => item.entry));
+        const status = allSlotsLogged(section) ? CompletionStatus.COMPLETED : CompletionStatus.PARTIAL;
+        const times = span == null ? UNTIMED : { startedAt: span.startedAt, durationSeconds: span.durationSeconds };
+        const loggedUnder = section.logged[0]?.entry.scheduleId ?? null;
+        return this.repository.recordCompletion(this.date, loggedUnder ?? (section.adHoc ? null : scheduleId), section.routine.id, section.routine.name, status, times, span?.completedAt ?? null);
     }
 }

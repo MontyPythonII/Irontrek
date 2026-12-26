@@ -1,5 +1,6 @@
 import { ExerciseSet } from './Exercise';
 import { LocalDate } from './LocalDate';
+import { MuscleGroup } from './MuscleGroup';
 import { CompletionStatus, DistanceUnit, ExerciseMetric, WeightUnit } from './Units';
 
 /*
@@ -172,6 +173,14 @@ export interface ProgressSummary
     readonly sessionCount : number;
     readonly lastCompletedAt : number | null;
     readonly lastDate : LocalDate | null;
+}
+
+// How many working sets of one exercise were performed on one day, with the muscle groups the exercise is tagged with now. Retagging an exercise therefore moves its past sets as well.
+export interface MuscleSetCount
+{
+    readonly date : LocalDate;
+    readonly groups : readonly MuscleGroup[];
+    readonly sets : number;
 }
 
 // Peak load of one logged session, already converted into the owning exercise's current unit so the grid sparkline stays on one scale.

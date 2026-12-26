@@ -1,24 +1,41 @@
 import { RouteProp, useRoute } from '@react-navigation/native';
 import React, { useMemo, useState } from 'react';
 import { FlatList, StyleSheet, View } from 'react-native';
-import { Button, Divider, Icon, Text } from 'react-native-paper';
+import { Button, Divider, Icon, IconButton, Text } from 'react-native-paper';
 import { DayState } from '../../domain/logic/DayStatus';
 import * as Formatters from '../../domain/logic/Formatters';
 import * as WorkoutTiming from '../../domain/logic/WorkoutTiming';
-import { Exercise } from '../../domain/model/Exercise';
+import { Exercise, setLabel } from '../../domain/model/Exercise';
 import { LocalDate } from '../../domain/model/LocalDate';
 import { ProgressEntry, WorkoutCompletion } from '../../domain/model/Tracking';
 import { useAppContainer, useObservable, useViewModel } from '../common/AppContext';
 import { reportFailure } from '../common/Reporting';
 import { AppCard, EmptyState, LoadingBox, SectionLabel, StatusBadge, toDayState } from '../components/Common';
-import { ConfirmDialog } from '../components/Dialogs';
+import { ConfirmDialog, TimeOfDayDialog } from '../components/Dialogs';
 import { OverflowMenu } from '../components/OverflowMenu';
 import { ScreenScaffold, useSnackbar } from '../components/ScreenScaffold';
 import { Navigate, RootParamList, useAppNavigation } from '../navigation/Routes';
 import { withAlpha } from '../theme/ColorMath';
 import { useAppTheme } from '../theme/AppTheme';
 import { AppIcons } from '../theme/Icons';
-import { DayDetailUiState, DayDetailViewModel, initialDayDetailState, LoggedExercise, RoutineSection } from './ProgressViewModels';
+import { canMarkFinished, DayDetailUiState, DayDetailViewModel, initialDayDetailState, LoggedExercise, RoutineSection } from './ProgressViewModels';
+
+const NO_TIMES : readonly number[] = [];
+
+// Why a corrected end time was turned down. The start is named because it is the limit people run into.
+export function endProblem(completion : WorkoutCompletion) : string
+{
+    const started = completion.startedAt == null ? '' : ` (${Formatters.timeOfDay(completion.startedAt)})`;
+    return `The end has to be after the start${started} and not in the future.`;
+}
+
+// "3 sets" for a session done in full, "2/3 sets" when some were skipped. Warm-ups are not counted: they are listed, but the figure is the work.
+export function loggedSetsText(entry : ProgressEntry) : string
+{
+    const planned = entry.sets.filter((set) => !set.warmup).length;
+    const performed = entry.workingSets.length;
+    return performed === planned ? `${planned} sets` : `${performed}/${planned} sets`;
+}
 
 // One row of the flattened day list; the list is virtualised so each header, label and card is its own item.
 type DayRow =
@@ -78,6 +95,8 @@ export function sectionDayState(section : RoutineSection, state : DayDetailUiSta
 }
 
 const SECONDS_PER_MINUTE : number = 60;
+const SET_LABEL_WIDTH : number = 56;
+const WARMUP_LABEL_WIDTH : number = 88;
 
 // When a routine's workout ran, for its header: "6:02 PM – 6:50 PM · 44:10 · paused 3:50". The running time is the workout's own clock, which stops while the workout is closed, so time spent away is named when it adds up to a minute or more. Null for a workout that was not timed.
 export function workoutTimesLabel(completion : WorkoutCompletion | null) : string | null
@@ -92,16 +111,16 @@ export function workoutTimesLabel(completion : WorkoutCompletion | null) : strin
     return [span, Formatters.elapsed(completion.durationSeconds), ...paused].join(' · ');
 }
 
-// How a logged exercise went on the clock: when it was started, how long it took, and the average rest between its sets. Null for a session logged before workouts were timed.
-export function loggedTimingLabel(entry : ProgressEntry) : string | null
+// How a logged exercise went on the clock: when it was started, how long it took, and the average rest between its sets. neighbourTimes are when the day's other sets were marked done, which is where the rest runs from in a superset. Null for a session logged before workouts were timed.
+export function loggedTimingLabel(entry : ProgressEntry, neighbourTimes : readonly number[] = NO_TIMES) : string | null
 {
     const started = entry.startedAt == null ? [] : [Formatters.timeOfDay(entry.startedAt)];
-    return Formatters.captionLine([...started, ...Formatters.timingParts(entry.durationSeconds, WorkoutTiming.averageRest(entry.metric, entry.sets))]);
+    return Formatters.captionLine([...started, ...Formatters.timingParts(entry.durationSeconds, WorkoutTiming.averageRest(entry.metric, entry.sets, neighbourTimes))]);
 }
 
 /*
  * DayDetailScreen
- * One day's results: each scheduled routine with its outcome and when its workout ran, the exercises logged under it with per-set values and the rest taken between sets, exercises not done, and any logged work outside the plan.
+ * One day's results: each scheduled routine with its outcome and when its workout ran, the exercises logged under it with per-set values and the rest taken between sets, exercises not done, and any logged work outside the plan. A timed workout's end can be corrected here, and a workout from an earlier day that was never marked finished can be.
  */
 export function DayDetailScreen() : React.JSX.Element
 {
@@ -113,7 +132,21 @@ export function DayDetailScreen() : React.JSX.Element
     const state = useObservable(viewModel.uiState, initialDayDetailState(date));
     const snackbar = useSnackbar();
     const [pendingDelete, setPendingDelete] = useState<LoggedExercise | null>(null);
+    const [editingEnd, setEditingEnd] = useState<WorkoutCompletion | null>(null);
     const rows = useMemo(() => buildDayRows(state), [state]);
+
+    // Saves a corrected end, or says why the time cannot be right and leaves the dialog open on it.
+    const saveEnd = (completion : WorkoutCompletion, hour : number, minute : number) : string | null =>
+    {
+        const moved = viewModel.endAt(completion, { hour, minute }, Date.now());
+        if (moved == null)
+        {
+            return endProblem(completion);
+        }
+        reportFailure(viewModel.moveEnd(completion, moved), snackbar.show, 'The end time could not be changed.');
+        setEditingEnd(null);
+        return null;
+    };
 
     const renderRow = (row : DayRow) : React.JSX.Element =>
     {
@@ -127,6 +160,8 @@ export function DayDetailScreen() : React.JSX.Element
                             section={row.section}
                             state={state}
                             onStart={() => Navigate.workout(navigation, row.section.routine.id, state.scheduleId)}
+                            onEditEnd={setEditingEnd}
+                            onMarkFinished={() => reportFailure(viewModel.markFinished(row.section, state.scheduleId), snackbar.show, `${row.section.routine.name} could not be marked as finished.`)}
                         />
                     </View>
                 );
@@ -184,36 +219,63 @@ export function DayDetailScreen() : React.JSX.Element
                     onDismiss={() => setPendingDelete(null)}
                 />
             ) : null}
+            {editingEnd != null ? (
+                <TimeOfDayDialog
+                    title="When did it end?"
+                    description={`${editingEnd.routineName} is recorded as ending at ${Formatters.timeOfDay(editingEnd.completedAt)}. Set the time it really ended and its length is worked out again.`}
+                    initialMillis={editingEnd.completedAt}
+                    onConfirm={(time) => saveEnd(editingEnd, time.hour, time.minute)}
+                    onDismiss={() => setEditingEnd(null)}
+                />
+            ) : null}
         </ScreenScaffold>
     );
 }
 
-function RoutineHeader({ section, state, onStart } : { section : RoutineSection; state : DayDetailUiState; onStart : () => void }) : React.JSX.Element
+interface RoutineHeaderProps
+{
+    section : RoutineSection;
+    state : DayDetailUiState;
+    onStart : () => void;
+    onEditEnd : (completion : WorkoutCompletion) => void;
+    onMarkFinished : () => void;
+}
+
+function RoutineHeader({ section, state, onStart, onEditEnd, onMarkFinished } : RoutineHeaderProps) : React.JSX.Element
 {
     const theme = useAppTheme();
     const dayState = sectionDayState(section, state);
     const canStart = state.date.equals(state.today) && section.status == null && !section.adHoc;
-    const times = workoutTimesLabel(section.completion);
+    const completion = section.completion;
+    const times = workoutTimesLabel(completion);
+    const name = section.routine.name;
     return (
-        <View testID={`routineSection-${section.routine.name}`}>
-            <Text variant="headlineSmall">{section.routine.name}</Text>
+        <View testID={`routineSection-${name}`}>
+            <Text variant="headlineSmall">{name}</Text>
             {section.routine.description.trim().length > 0
                 ? <Text variant="bodyMedium" style={{ color: theme.colors.onSurfaceVariant }}>{section.routine.description}</Text>
                 : null}
-            {times != null ? (
+            {times != null && completion != null ? (
                 <View style={styles.timesRow}>
                     <Icon source={AppIcons.schedule} size={16} color={theme.colors.onSurfaceVariant} />
-                    <Text variant="bodyMedium" style={[styles.timesText, { color: theme.colors.onSurfaceVariant }]} testID={`routineTimes-${section.routine.name}`}>{times}</Text>
+                    <Text variant="bodyMedium" style={[styles.timesText, { color: theme.colors.onSurfaceVariant }]} testID={`routineTimes-${name}`}>{times}</Text>
+                    <IconButton icon={AppIcons.edit} size={18} iconColor={theme.colors.onSurfaceVariant} onPress={() => onEditEnd(completion)} accessibilityLabel={`Change when ${name} ended`} style={styles.editEnd} testID={`editEnd-${name}`} />
                 </View>
             ) : null}
             <View style={styles.headerRow}>
-                <StatusBadge state={dayState} label={section.adHoc && section.status == null ? 'In progress' : dayState.label} />
+                {/* The badge pins itself to the start of its parent so that it hugs its label in a column. In this row that would hold it at the top, above the text and buttons beside it, so it gets a parent of its own for the row to centre. */}
+                <View>
+                    <StatusBadge state={dayState} label={section.adHoc && section.status == null ? 'In progress' : dayState.label} />
+                </View>
                 {section.adHoc
                     ? <Text variant="labelMedium" style={[styles.offPlan, { color: theme.colors.onSurfaceVariant }]}>Not on the plan</Text>
                     : null}
                 <View style={styles.flex} />
                 {canStart
-                    ? <Button mode="contained-tonal" icon={AppIcons.play} onPress={onStart} testID={`startSection-${section.routine.name}`}>Start</Button>
+                    ? <Button mode="contained-tonal" icon={AppIcons.play} onPress={onStart} testID={`startSection-${name}`}>Start</Button>
+                    : null}
+                {canMarkFinished(section, state.date, state.today)
+                    ? <Button mode="contained-tonal" icon={AppIcons.check} onPress={onMarkFinished} testID={`markFinished-${name}`}>Mark as finished</Button>
                     : null}
             </View>
         </View>
@@ -224,10 +286,11 @@ function LoggedExerciseCard({ logged, onDelete } : { logged : LoggedExercise; on
 {
     const theme = useAppTheme();
     const entry = logged.entry;
-    const performed = entry.performedSets.length;
-    const setsText = performed === entry.sets.length ? `${entry.sets.length} sets` : `${performed}/${entry.sets.length} sets`;
-    const timing = loggedTimingLabel(entry);
-    const rests = WorkoutTiming.restsBefore(entry.metric, entry.sets);
+    const setsText = loggedSetsText(entry);
+    const timing = loggedTimingLabel(entry, logged.neighbourTimes);
+    const rests = WorkoutTiming.restsBefore(entry.metric, entry.sets, logged.neighbourTimes);
+    // "Warm-up 1" needs more room than "Set 1", and one width for the whole card keeps the values in a column.
+    const labelWidth = entry.sets.some((set) => set.warmup) ? WARMUP_LABEL_WIDTH : SET_LABEL_WIDTH;
     return (
         <AppCard borderColor={withAlpha(theme.colors.primary, 0.3)} testID={`loggedEntry-${logged.exerciseName}`}>
             <View style={[styles.cardTitleRow, styles.loggedTitle]}>
@@ -247,7 +310,7 @@ function LoggedExerciseCard({ logged, onDelete } : { logged : LoggedExercise; on
                 : null}
             {entry.sets.map((set, index) => (
                 <View key={index} style={styles.setRow}>
-                    <Text variant="labelLarge" style={[styles.setLabel, { color: theme.colors.onSurfaceVariant }]}>{`Set ${index + 1}`}</Text>
+                    <Text variant="labelLarge" style={{ width: labelWidth, color: theme.colors.onSurfaceVariant }}>{setLabel(entry.sets, index)}</Text>
                     {set.skipped ? (
                         <>
                             <Icon source={AppIcons.skipNext} size={16} color={theme.colors.onSurfaceVariant} />
@@ -256,7 +319,7 @@ function LoggedExerciseCard({ logged, onDelete } : { logged : LoggedExercise; on
                     ) : (
                         <>
                             <Text variant="bodyLarge">{Formatters.metricValue(entry.metric, set.value, entry.distanceUnit)}</Text>
-                            {set.weight > 0 ? <Text variant="bodyLarge" style={styles.weightText}>{`× ${Formatters.weight(set.weight, entry.weightUnit)}`}</Text> : null}
+                            {set.weight > 0 ? <Text variant="bodyLarge" style={styles.weightText}>{`× ${Formatters.load(set.weight, entry.weightUnit, logged.bodyweight)}`}</Text> : null}
                         </>
                     )}
                     {rests[index] != null ? (
@@ -292,6 +355,7 @@ const styles = StyleSheet.create({
     headerRow: { flexDirection: 'row', alignItems: 'center', marginTop: 8, minHeight: 40 },
     timesRow: { flexDirection: 'row', alignItems: 'center', marginTop: 4 },
     timesText: { marginLeft: 6, flexShrink: 1 },
+    editEnd: { margin: 0, marginLeft: 2 },
     timing: { marginTop: -4, marginBottom: 6 },
     restText: { flex: 1, textAlign: 'right' },
     offPlan: { marginLeft: 8 },
@@ -300,7 +364,6 @@ const styles = StyleSheet.create({
     loggedTitle: { marginBottom: 8 },
     checkBox: { padding: 4 },
     setRow: { flexDirection: 'row', alignItems: 'center', paddingVertical: 3 },
-    setLabel: { width: 56 },
     skippedText: { marginLeft: 4 },
     weightText: { marginLeft: 16 },
     notDoneContent: { paddingHorizontal: 16, paddingVertical: 12 }

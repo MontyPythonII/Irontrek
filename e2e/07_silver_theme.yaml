@@ -33,7 +33,9 @@ name: Silver theme
 - takeScreenshot: silver_dark_exercises
 - tapOn:
     id: "tab-Routines"
-- assertVisible: "Push Day"
+# The first card of the alphabetical list, so the screenshot shows the list from its top.
+- assertVisible:
+    id: "routineCard-Core & Mobility"
 - takeScreenshot: silver_dark_routines
 - tapOn:
     id: "tab-Schedules"

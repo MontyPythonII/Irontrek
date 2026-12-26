@@ -3,6 +3,10 @@ import { ScrollView, StyleSheet, View } from 'react-native';
 import { Appbar, Button, Icon, Text } from 'react-native-paper';
 import * as Formatters from '../../domain/logic/Formatters';
 import * as Supersets from '../../domain/logic/Supersets';
+import * as TimeInsights from '../../domain/logic/TimeInsights';
+import { UsualDuration } from '../../domain/logic/TimeInsights';
+import * as WeekSummaries from '../../domain/logic/WeekSummary';
+import { WeekSummary } from '../../domain/logic/WeekSummary';
 import { LocalDate } from '../../domain/model/LocalDate';
 import { Routine, RoutineSlot } from '../../domain/model/Routine';
 import { DayIndex } from '../../domain/model/Schedule';
@@ -19,7 +23,7 @@ import { HomeUiState, HomeViewModel, initialHomeState, TodayRoutine, UpcomingDay
 
 /*
  * HomeScreen
- * Dashboard: greeting, one hero card per routine scheduled today (each independently startable, resumable, or reviewable), the upcoming days strip, and a quick-start list so any routine can be trained ad hoc.
+ * Dashboard: greeting, this week's workouts, training time and streak, one hero card per routine scheduled today (each independently startable, resumable, or reviewable), the upcoming days strip, and a quick-start list so any routine can be trained ad hoc.
  */
 export function HomeScreen() : React.JSX.Element
 {
@@ -45,6 +49,7 @@ export function HomeScreen() : React.JSX.Element
             {state.loading ? <LoadingBox /> : (
                 <ScrollView contentContainerStyle={styles.list}>
                     <Greeting state={state} />
+                    {WeekSummaries.hasContent(state.week) ? <WeekCard week={state.week} onPress={() => Navigate.tab(navigation, 'Progress')} /> : null}
                     <TodaySection state={state} onStart={startWorkout} onOpenDay={openDay} onOpenSchedules={() => Navigate.tab(navigation, 'Schedules')} />
                     {state.extraCompletions.length > 0 ? (
                         <>
@@ -71,7 +76,9 @@ export function HomeScreen() : React.JSX.Element
                     {state.allRoutines.length > 0 ? (
                         <>
                             <SectionLabel text="Start any routine" />
-                            {state.allRoutines.map((routine) => <QuickStartRow key={`quick-${routine.id}`} routine={routine} onStart={() => startWorkout(routine.id)} />)}
+                            {state.allRoutines.map((routine) => (
+                                <QuickStartRow key={`quick-${routine.id}`} routine={routine} usual={state.usualByRoutine.get(routine.id) ?? null} onStart={() => startWorkout(routine.id)} />
+                            ))}
                         </>
                     ) : (
                         <EmptyState
@@ -161,6 +168,33 @@ function Greeting({ state } : { state : HomeUiState }) : React.JSX.Element
     );
 }
 
+// The caption under the week's workout count. Workouts done outside the plan are not part of "3 of 4", so they are named beside it.
+export function workoutsCaption(week : WeekSummary) : string
+{
+    return week.planned > 0 && week.extra > 0 ? `Workouts · +${week.extra} extra` : 'Workouts';
+}
+
+// "5 days", counting workout days; the caption says it is a streak.
+export function streakLabel(days : number) : string
+{
+    return Formatters.count(days, 'day');
+}
+
+// This week at a glance: workouts done against the plan, time trained, and the run of workout days. Tapping it opens the Progress tab, where the detail is.
+function WeekCard({ week, onPress } : { week : WeekSummary; onPress : () => void }) : React.JSX.Element
+{
+    return (
+        <AppCard onPress={onPress} padding={0} contentStyle={styles.weekCard} testID="weekCard" accessibilityLabel="This week">
+            <SectionLabel text="This week" style={styles.weekLabel} />
+            <View style={styles.weekStats}>
+                <View testID="weekWorkouts"><StatColumn value={WeekSummaries.workoutsLabel(week)} caption={workoutsCaption(week)} /></View>
+                <View testID="weekTime"><StatColumn value={week.trainingSeconds > 0 ? Formatters.longDuration(week.trainingSeconds) : '–'} caption="Training time" /></View>
+                {week.streak != null ? <View testID="weekStreak"><StatColumn value={streakLabel(week.streak)} caption="Streak" /></View> : null}
+            </View>
+        </AppCard>
+    );
+}
+
 function todayLabel(today : LocalDate) : string
 {
     return `Today · ${DayIndex.names[DayIndex.of(today)]}`.toUpperCase();
@@ -202,6 +236,12 @@ function TodayRoutineCard({ entry, today, showDateLabel, showDescriptions, onSta
                         ? <Text variant="bodyMedium" style={{ color: withAlpha(onHero, 0.8) }}>{routine.description}</Text>
                         : null}
                     {entry.status != null ? <StatusLine status={entry.status} /> : null}
+                    {!reviewOnly && entry.usual != null ? (
+                        <View style={[styles.row, styles.statusLine]}>
+                            <Icon source={AppIcons.schedule} size={16} color={withAlpha(onHero, 0.8)} />
+                            <Text variant="labelLarge" style={[styles.statusText, { color: withAlpha(onHero, 0.8) }]} testID={`usualTime-${routine.id}`}>{TimeInsights.usualLabel(entry.usual)}</Text>
+                        </View>
+                    ) : null}
                 </View>
                 <Button
                     mode="contained"
@@ -324,11 +364,21 @@ function UpcomingDayCard({ day, today, onPress } : { day : UpcomingDay; today : 
 }
 
 // A routine with nothing in it cannot be trained, and starting it would only open the "Nothing to train" dead end, so its row is not a button.
-function QuickStartRow({ routine, onStart } : { routine : Routine; onStart : () => void }) : React.JSX.Element
+export function quickStartSummary(routine : Routine, usual : UsualDuration | null) : string
+{
+    if (routine.isEmpty)
+    {
+        return 'No exercises yet';
+    }
+    const size = `${Formatters.count(routine.exerciseCount, 'exercise')} · ${Formatters.count(routine.totalSets, 'set')}`;
+    return usual == null ? size : `${size} · ${TimeInsights.aboutDuration(usual.seconds)}`;
+}
+
+function QuickStartRow({ routine, usual, onStart } : { routine : Routine; usual : UsualDuration | null; onStart : () => void }) : React.JSX.Element
 {
     const theme = useAppTheme();
     const startable = !routine.isEmpty;
-    const summary = startable ? `${Formatters.count(routine.exerciseCount, 'exercise')} · ${Formatters.count(routine.totalSets, 'set')}` : 'No exercises yet';
+    const summary = quickStartSummary(routine, usual);
     return (
         <AppCard onPress={startable ? onStart : undefined} padding={0} contentStyle={styles.compactCard} testID={`quickStart-${routine.id}`} accessibilityLabel={`Start ${routine.name}`}>
             <View style={styles.row}>
@@ -357,6 +407,10 @@ const styles = StyleSheet.create({
     list: { paddingHorizontal: 16, paddingTop: 8, paddingBottom: 32, gap: 12 },
     compactCard: { paddingHorizontal: 16, paddingVertical: 12 },
     greeting: { paddingVertical: 4 },
+    weekCard: { paddingHorizontal: 16, paddingTop: 4, paddingBottom: 14 },
+    weekLabel: { paddingBottom: 2 },
+    // Three figures fit side by side on most phones; on a narrow one, or with long values, the row wraps rather than clipping.
+    weekStats: { flexDirection: 'row', flexWrap: 'wrap', columnGap: 28, rowGap: 12 },
     heroDate: { marginBottom: 6 },
     heroHeader: { flexDirection: 'row', alignItems: 'flex-start', gap: 12 },
     heroButton: { marginTop: 2 },

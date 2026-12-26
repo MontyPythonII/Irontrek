@@ -1,0 +1,222 @@
+# Tags a new bodyweight exercise with a muscle group and a warm-up set, filters the library by muscle group, unlinks and relinks Leg Day's superset in the routine editor, trains its warm-ups and superset, then checks the week summary on Home, the day log's end-time editor and the Insights tab.
+appId: io.github.montypythonii.irontrek.rn
+name: Warm-ups, supersets, muscle groups and insights
+---
+- runFlow: subflows/launch_fresh.yaml
+- runFlow: subflows/load_sample.yaml
+
+# A new bodyweight exercise with a muscle group and one warm-up set.
+- tapOn:
+    id: "tab-Exercises"
+- tapOn:
+    id: "newExerciseFab"
+- tapOn:
+    id: "exerciseName"
+- inputText: "Ring Dip"
+- hideKeyboard
+- scrollUntilVisible:
+    element:
+      id: "muscle-triceps"
+    direction: DOWN
+- tapOn:
+    id: "muscle-triceps"
+- scrollUntilVisible:
+    element:
+      id: "bodyweightToggle"
+    direction: DOWN
+- tapOn:
+    id: "bodyweightToggle"
+- scrollUntilVisible:
+    element:
+      id: "uniform-value"
+    direction: DOWN
+- tapOn:
+    id: "uniform-value"
+- inputText: "8"
+- hideKeyboard
+- scrollUntilVisible:
+    element:
+      id: "addWarmup"
+    direction: DOWN
+# Warm-ups cannot be suggested from a body weight that is never entered.
+- assertNotVisible:
+    id: "suggestWarmups"
+- tapOn:
+    id: "addWarmup"
+- scrollUntilVisible:
+    element:
+      id: "warmup1-value"
+    direction: DOWN
+- tapOn:
+    id: "warmup1-value"
+- inputText: "5"
+- hideKeyboard
+- tapOn:
+    id: "saveAction"
+
+- tapOn:
+    id: "exerciseSearch"
+- inputText: "ring"
+- hideKeyboard
+- assertVisible:
+    id: "exerciseCard-Ring Dip"
+- assertVisible:
+    id: "exerciseMuscles-Ring Dip"
+- assertVisible: "Bodyweight"
+- assertVisible: "1 warm-up"
+- tapOn:
+    id: "exerciseSearch"
+- eraseText: 4
+- hideKeyboard
+
+# The muscle filter narrows the library, and "All" brings it back.
+- tapOn:
+    id: "muscleFilter-chest"
+- assertVisible:
+    id: "exerciseCard-Barbell Bench Press"
+- assertNotVisible:
+    id: "exerciseCard-Barbell Back Squat"
+- tapOn:
+    id: "muscleFilter-all"
+- assertVisible:
+    id: "exerciseCard-Barbell Back Squat"
+
+# Leg Day ends with a superset. The link comes off at its bar and goes back on from the menu.
+- tapOn:
+    id: "tab-Routines"
+- assertVisible: "1 superset"
+- tapOn:
+    id: "routineCard-Leg Day"
+- scrollUntilVisible:
+    element:
+      id: "linkBar-4"
+    direction: DOWN
+- assertVisible: "Done back to back"
+- tapOn:
+    id: "unlinkNext-4"
+- assertNotVisible:
+    id: "linkBar-4"
+- scrollUntilVisible:
+    element:
+      id: "slotMenu-4"
+    direction: UP
+- tapOn:
+    id: "slotMenu-4"
+- tapOn:
+    id: "menuLinkNext"
+- scrollUntilVisible:
+    element:
+      id: "linkBar-4"
+    direction: DOWN
+- tapOn:
+    id: "saveAction"
+
+# The squat opens with its two warm-up sets, which are named apart from the working sets.
+- scrollUntilVisible:
+    element:
+      id: "startRoutine-Leg Day"
+    direction: DOWN
+- tapOn:
+    id: "startRoutine-Leg Day"
+- assertVisible: "0 of 5 exercises done"
+- tapOn:
+    id: "slot1-start"
+- assertVisible: "Warm-up 1"
+- tapOn:
+    id: "s1set1-done"
+- assertVisible:
+    id: "restChip"
+- tapOn:
+    id: "skipRest"
+- scrollUntilVisible:
+    element:
+      id: "slot1-skip"
+    direction: DOWN
+- tapOn:
+    id: "slot1-skip"
+
+# Starting one exercise of the superset starts both, and the rest only comes once each has done its set.
+- scrollUntilVisible:
+    element:
+      id: "slot4-start"
+    direction: DOWN
+- assertVisible: "SUPERSET · 1 OF 2"
+- tapOn:
+    id: "slot4-start"
+- scrollUntilVisible:
+    element:
+      id: "s4set1-done"
+    direction: DOWN
+- tapOn:
+    id: "s4set1-done"
+- assertNotVisible:
+    id: "restChip"
+- scrollUntilVisible:
+    element:
+      id: "s5set1-done"
+    direction: DOWN
+- tapOn:
+    id: "s5set1-done"
+- assertVisible:
+    id: "restChip"
+- tapOn:
+    id: "skipRest"
+- tapOn:
+    id: "finishWorkout"
+- assertVisible: "Finish early?"
+- tapOn:
+    id: "confirmButton"
+- assertVisible:
+    id: "routineList"
+
+# Home sums the week up: workouts against the plan, time trained and the streak.
+- tapOn:
+    id: "tab-Home"
+- assertVisible:
+    id: "weekCard"
+- assertVisible:
+    id: "weekWorkouts"
+- assertVisible:
+    id: "weekTime"
+- assertVisible:
+    id: "weekStreak"
+
+# The day log lists the warm-up with the sets, and the workout's end can be corrected there. The day's planned routine comes first in the log, so on any day but the sample plan's Leg Day this one starts below the fold.
+- tapOn:
+    id: "todayLogButton"
+- scrollUntilVisible:
+    element:
+      id: "editEnd-Leg Day"
+    direction: DOWN
+- tapOn:
+    id: "editEnd-Leg Day"
+- assertVisible: "When did it end?"
+- assertVisible:
+    id: "timeHour"
+- tapOn:
+    id: "timeCancel"
+- scrollUntilVisible:
+    element:
+      id: "loggedEntry-Leg Curl"
+    direction: DOWN
+- back
+
+# Insights: training time, how long the routine took, and the sets each muscle group got this week.
+- tapOn:
+    id: "tab-Progress"
+- tapOn:
+    id: "progressTab-Insights"
+- assertVisible:
+    id: "trainingTimeCard"
+- scrollUntilVisible:
+    element:
+      id: "routineLengthCard"
+    direction: DOWN
+- scrollUntilVisible:
+    element:
+      id: "muscleSets-hamstrings"
+    direction: DOWN
+- scrollUntilVisible:
+    element:
+      id: "muscleSets-calves"
+    direction: DOWN

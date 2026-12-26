@@ -11,7 +11,7 @@ import { ExerciseMetric } from '../../domain/model/Units';
 import { NativeTimerHost, WorkoutCues, WorkoutNotifier } from '../../native/PlatformWorkout';
 import { useAppContainer, useObservable, useViewModel } from '../common/AppContext';
 import { AppCard, ChipRow, EmptyState, IndexBadge, LoadingBox } from '../components/Common';
-import { ConfirmDialog, DurationPickerDialog } from '../components/Dialogs';
+import { AppDialog, ConfirmDialog, DurationPickerDialog } from '../components/Dialogs';
 import { NumberField } from '../components/Forms';
 import { HeroSurface, useOnHero } from '../components/HeroSurface';
 import { AppBarTitle, ScreenScaffold } from '../components/ScreenScaffold';
@@ -227,7 +227,7 @@ export function ActiveWorkoutScreen() : React.JSX.Element
     {
         if (state.allResolved)
         {
-            void controller.finishWorkout();
+            controller.requestFinish();
         }
         else
         {
@@ -300,10 +300,26 @@ export function ActiveWorkoutScreen() : React.JSX.Element
                     onConfirm={() =>
                     {
                         setConfirmFinish(false);
-                        void controller.finishWorkout();
+                        controller.requestFinish();
                     }}
                     onDismiss={() => setConfirmFinish(false)}
                 />
+            ) : null}
+
+            {state.finishCheck != null ? (
+                <AppDialog
+                    title="When did you finish?"
+                    onDismiss={() => controller.dismissFinishCheck()}
+                    testID="finishCheckDialog"
+                    actions={(
+                        <>
+                            <Button onPress={() => controller.answerFinishCheck(false)} testID="finishNow">Now</Button>
+                            <Button onPress={() => controller.answerFinishCheck(true)} testID="finishAtLastSet">{`At ${Formatters.timeOfDay(state.finishCheck.lastSetAt)}`}</Button>
+                        </>
+                    )}
+                >
+                    <FinishCheckText lastSetAt={state.finishCheck.lastSetAt} />
+                </AppDialog>
             ) : null}
 
             {restDialogSlot != null ? (
@@ -382,6 +398,14 @@ function ElapsedClock({ controller, running } : { controller : ActiveWorkoutCont
             </Text>
         </View>
     );
+}
+
+function FinishCheckText({ lastSetAt } : { lastSetAt : number }) : React.JSX.Element
+{
+    const theme = useAppTheme();
+    // Read once when the question opens: the wording does not need to tick while it is on screen.
+    const [now] = useState<number>(() => Date.now());
+    return <Text variant="bodyMedium" style={{ color: theme.colors.onSurfaceVariant }} testID="finishCheckMessage">{finishCheckMessage(lastSetAt, now)}</Text>;
 }
 
 function activeEntry(state : WorkoutUiState, slotIndex : number) : ExerciseState | null

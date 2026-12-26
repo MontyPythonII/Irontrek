@@ -1,17 +1,22 @@
 import { MemoryKeyValueStore, SettingsRepository } from '../../data/settings/SettingsRepository';
 import * as ShareCodec from '../../data/share/ShareCodec';
+import { MovedEnd } from '../../domain/logic/WorkoutTiming';
 import { Exercise, ExerciseSet, RepRange } from '../../domain/model/Exercise';
 import { LocalDate } from '../../domain/model/LocalDate';
+import { MuscleGroup } from '../../domain/model/MuscleGroup';
 import { Routine, RoutineSlot } from '../../domain/model/Routine';
 import { Schedule } from '../../domain/model/Schedule';
 import { ProgressEntry, ProgressSummary, SparklinePoint, WorkoutCompletion } from '../../domain/model/Tracking';
 import { CompletionStatus, DistanceUnit, ExerciseMetric, WeightUnit } from '../../domain/model/Units';
 import { createTestEnvironment, firstValue, flush, TestEnvironment } from '../../testSupport/TestDatabase';
 import { ExerciseEditorViewModel } from '../exercises/ExerciseEditorViewModel';
-import { ExerciseListViewModel, filterExercises } from '../exercises/ExerciseListViewModel';
-import { HomeUiState, HomeViewModel } from '../home/HomeViewModel';
-import { buildDayDetail, buildExerciseProgress, buildProgressCards, DayDetailViewModel, ExerciseProgressViewModel, groupByDate, ProgressGridViewModel } from '../progress/ProgressViewModels';
-import { alternativeTargets, RoutineEditorViewModel } from '../routines/RoutineEditorViewModel';
+import { activeFilter, ExerciseListViewModel, filterExercises, groupsInUse } from '../exercises/ExerciseListViewModel';
+import { HomeUiState, HomeViewModel, usualDurations } from '../home/HomeViewModel';
+import {
+    allSlotsLogged, buildDayDetail, buildExerciseProgress, buildProgressCards, buildRestPoints, canMarkFinished, DayDetailViewModel, ExerciseProgressViewModel, groupByDate, InsightsViewModel, ProgressGridViewModel,
+    RoutineSection
+} from '../progress/ProgressViewModels';
+import { alternativeTargets, RoutineEditorViewModel, slotGroups } from '../routines/RoutineEditorViewModel';
 import { ImportViewModel } from '../schedules/ImportViewModel';
 import { ScheduleEditorViewModel } from '../schedules/ScheduleEditorViewModel';
 import { ScheduleListViewModel } from '../schedules/ScheduleListViewModel';
@@ -1044,7 +1049,7 @@ describe('Home and progress audit fixes', () =>
         const state = buildExerciseProgress(plank, [reps, timed]);
         expect(state.entries.map((item) => item.id)).toEqual([2]);
         expect(state.otherMetricCount).toBe(1);
-        expect(buildExerciseProgress(null, [reps])).toEqual({ loading: false, exercise: null, entries: [], otherMetricCount: 0 });
+        expect(buildExerciseProgress(null, [reps])).toEqual({ loading: false, exercise: null, entries: [], otherMetricCount: 0, rests: [] });
     });
 
     // P4: plans saved before H3 can hold one routine twice on a day.
@@ -1055,5 +1060,623 @@ describe('Home and progress audit fixes', () =>
         const schedule = new Schedule({ id: 5, name: 'Plan', startDate: today.minusDays(7), days: [[legs, legs], [], [], [], [], [], []] });
         const state = buildDayDetail({ date: today, today, schedule, completions: [], entries: [entry(1, 10, 1, [new ExerciseSet(5, 100)], 1)], exercises: [squat], routines: [legs] });
         expect(state.sections.map((section) => [section.routine.name, section.logged.length, section.notDone.length])).toEqual([['Legs', 1, 0]]);
+    });
+});
+
+describe('Exercise editor warm-ups, bodyweight and muscle groups', () =>
+{
+    async function openEditor(exerciseId : number = 0) : Promise<ExerciseEditorViewModel>
+    {
+        const viewModel = new ExerciseEditorViewModel(env.repository, env.settings, exerciseId);
+        await until(() => viewModel.current, (value) => !value.loading);
+        return viewModel;
+    }
+
+    async function saved(viewModel : ExerciseEditorViewModel) : Promise<Exercise>
+    {
+        viewModel.save();
+        await until(() => viewModel.current, (value) => value.saved);
+        return (await env.repository.getAllExercises())[0] as Exercise;
+    }
+
+    function warmupFields(viewModel : ExerciseEditorViewModel) : string[][]
+    {
+        return viewModel.current.warmups.map((draft) => [draft.value, draft.weight]);
+    }
+
+    it('saves warm-ups in front of the working sets and loads them back as their own list', async () =>
+    {
+        const viewModel = await openEditor();
+        viewModel.setName('Squat');
+        viewModel.updateUniform((draft) => ({ ...draft, value: '5', weight: '185' }));
+        viewModel.addWarmup();
+        viewModel.updateWarmup(0, (draft) => ({ ...draft, value: '5', weight: '95', note: ' easy ' }));
+        // A new warm-up starts as a copy of the one before it.
+        viewModel.addWarmup();
+        expect(viewModel.current.warmups[1]).toEqual(viewModel.current.warmups[0]);
+        viewModel.updateWarmup(1, (draft) => ({ ...draft, value: '3', weight: '135', note: '' }));
+        const squat = await saved(viewModel);
+        expect(squat.sets.map((set) => [set.value, set.weight, set.warmup, set.note])).toEqual([
+            [5, 95, true, 'easy'],
+            [3, 135, true, ''],
+            [5, 185, false, ''],
+            [5, 185, false, ''],
+            [5, 185, false, '']
+        ]);
+        expect([squat.uniformSets, squat.setCount]).toEqual([true, 3]);
+
+        const editor = await openEditor(squat.id);
+        expect([editor.current.setCount, editor.current.uniformSets, editor.current.uniform.weight]).toEqual(['3', true, '185']);
+        expect(warmupFields(editor)).toEqual([['5', '95'], ['3', '135']]);
+        editor.removeWarmup(0);
+        const edited = await saved(editor);
+        expect(edited.sets.map((set) => [set.weight, set.warmup])).toEqual([[135, true], [185, false], [185, false], [185, false]]);
+    });
+
+    it('suggests warm-ups from the first working set, replacing the ones there', async () =>
+    {
+        const viewModel = await openEditor();
+        viewModel.setBarExercise(true);
+        viewModel.addWarmup();
+        viewModel.updateUniform((draft) => ({ ...draft, value: '10', weight: '135' }));
+        viewModel.suggestWarmups();
+        expect(viewModel.current.warmups.map((draft) => [draft.value, draft.weight, draft.perSide])).toEqual([['8', '70', '12.5'], ['5', '95', '25'], ['3', '115', '35']]);
+        expect(viewModel.current.errorMessage).toBeNull();
+        viewModel.updateUniform((draft) => ({ ...draft, value: '5', weight: '225' }));
+        viewModel.suggestWarmups();
+        expect(warmupFields(viewModel)).toEqual([['5', '115'], ['5', '160'], ['3', '190']]);
+    });
+
+    it('suggests from set 1 when the sets differ', async () =>
+    {
+        const viewModel = await openEditor();
+        viewModel.setUniform(false);
+        viewModel.updateSet(0, (draft) => ({ ...draft, value: '5', weight: '200' }));
+        viewModel.updateSet(1, (draft) => ({ ...draft, value: '3', weight: '300' }));
+        viewModel.suggestWarmups();
+        expect(warmupFields(viewModel)).toEqual([['5', '100'], ['5', '140'], ['3', '170']]);
+    });
+
+    it('says what is missing instead of suggesting from nothing', async () =>
+    {
+        const viewModel = await openEditor();
+        viewModel.suggestWarmups();
+        expect(viewModel.current.errorMessage).toBe('Enter the reps and weight of your first working set, then suggest the warm-ups.');
+        viewModel.setBarExercise(true);
+        viewModel.updateUniform((draft) => ({ ...draft, value: '10', weight: '45' }));
+        viewModel.suggestWarmups();
+        expect(viewModel.current.errorMessage).toBe('That weight is too light to need warm-up sets.');
+        expect(viewModel.current.warmups).toEqual([]);
+        // Typing clears the message again.
+        viewModel.updateUniform((draft) => ({ ...draft, weight: '135' }));
+        expect(viewModel.current.errorMessage).toBeNull();
+    });
+
+    it('names the warm-up whose fields cannot be read', async () =>
+    {
+        const viewModel = await openEditor();
+        viewModel.setName('Squat');
+        viewModel.updateUniform((draft) => ({ ...draft, value: '5', weight: '185' }));
+        viewModel.addWarmup();
+        viewModel.updateWarmup(0, (draft) => ({ ...draft, value: '5', weight: '95' }));
+        viewModel.addWarmup();
+        viewModel.updateWarmup(1, (draft) => ({ ...draft, value: '' }));
+        viewModel.save();
+        expect(viewModel.current.errorMessage).toBe('Enter a valid reps value for warm-up 2.');
+        viewModel.updateWarmup(1, (draft) => ({ ...draft, value: '3', weight: 'heavy' }));
+        viewModel.save();
+        expect(viewModel.current.errorMessage).toBe('Enter a valid weight for warm-up 2.');
+        expect(await env.repository.getAllExercises()).toHaveLength(0);
+    });
+
+    it('stops at eight warm-ups', async () =>
+    {
+        const viewModel = await openEditor();
+        for (let count = 0; count < 12; count++)
+        {
+            viewModel.addWarmup();
+        }
+        expect(viewModel.current.warmups).toHaveLength(8);
+        viewModel.removeWarmup(20);
+        expect(viewModel.current.warmups).toHaveLength(8);
+    });
+
+    it('converts the warm-ups with the working sets when the weight unit changes', async () =>
+    {
+        const viewModel = await openEditor();
+        viewModel.setBarExercise(true);
+        viewModel.updateUniform((draft) => ({ ...draft, value: '5', weight: '225' }));
+        viewModel.addWarmup();
+        viewModel.updateWarmup(0, (draft) => ({ ...draft, value: '5', weight: '135' }));
+        expect(viewModel.current.warmups[0]?.perSide).toBe('45');
+        viewModel.setWeightUnit(WeightUnit.KG);
+        // Converted weights land on the nearest half, like every weight in the app.
+        expect([viewModel.current.uniform.weight, viewModel.current.warmups[0]?.weight, viewModel.current.warmups[0]?.perSide]).toEqual(['102', '61', '20.5']);
+        // Typing plates per side on a warm-up fills in its total, as on a working set.
+        viewModel.updateWarmup(0, (draft) => ({ ...draft, perSide: '20' }));
+        expect(viewModel.current.warmups[0]?.weight).toBe('60');
+    });
+
+    it('opens an exercise as "same values" from its working sets, whatever its warm-ups are', async () =>
+    {
+        const warm = new ExerciseSet(5, 95, '', false, null, true);
+        const same = await env.repository.saveExercise(new Exercise({ name: 'Same', sets: [warm, new ExerciseSet(5, 185), new ExerciseSet(5, 185)] }));
+        const mixed = await env.repository.saveExercise(new Exercise({ name: 'Mixed', sets: [warm, new ExerciseSet(5, 185), new ExerciseSet(3, 205)] }));
+        const first = await openEditor(same);
+        expect([first.current.uniformSets, first.current.uniform.value, first.current.uniform.weight, first.current.setCount]).toEqual([true, '5', '185', '2']);
+        const second = await openEditor(mixed);
+        expect([second.current.uniformSets, second.current.perSet.map((draft) => draft.weight)]).toEqual([false, ['185', '205']]);
+    });
+
+    it('lets an exercise be barbell or bodyweight, never both', async () =>
+    {
+        const viewModel = await openEditor();
+        viewModel.setBodyweight(true);
+        expect([viewModel.current.bodyweight, viewModel.current.barExercise]).toEqual([true, false]);
+        viewModel.setBarExercise(true);
+        expect([viewModel.current.bodyweight, viewModel.current.barExercise]).toEqual([false, true]);
+        viewModel.setBodyweight(true);
+        expect([viewModel.current.bodyweight, viewModel.current.barExercise]).toEqual([true, false]);
+        viewModel.setBodyweight(false);
+        expect([viewModel.current.bodyweight, viewModel.current.barExercise]).toEqual([false, false]);
+    });
+
+    it('saves a bodyweight exercise with nothing added, and one with weight added', async () =>
+    {
+        const viewModel = await openEditor();
+        viewModel.setName('Pull-ups');
+        viewModel.setBodyweight(true);
+        viewModel.updateUniform((draft) => ({ ...draft, value: '8' }));
+        const pullUps = await saved(viewModel);
+        expect([pullUps.bodyweight, pullUps.barExercise, pullUps.sets.map((set) => set.weight)]).toEqual([true, false, [0, 0, 0]]);
+
+        const editor = await openEditor(pullUps.id);
+        expect(editor.current.bodyweight).toBe(true);
+        editor.updateUniform((draft) => ({ ...draft, weight: '25' }));
+        const weighted = await saved(editor);
+        expect([weighted.bodyweight, weighted.sets.map((set) => set.weight)]).toEqual([true, [25, 25, 25]]);
+    });
+
+    it('tags muscle groups in the list\'s own order and loads them back', async () =>
+    {
+        const viewModel = await openEditor();
+        viewModel.setName('Squat');
+        viewModel.updateUniform((draft) => ({ ...draft, value: '5', weight: '185' }));
+        viewModel.toggleMuscleGroup(MuscleGroup.QUADS);
+        viewModel.toggleMuscleGroup(MuscleGroup.CHEST);
+        viewModel.toggleMuscleGroup(MuscleGroup.GLUTES);
+        expect(viewModel.current.muscleGroups).toEqual([MuscleGroup.CHEST, MuscleGroup.GLUTES, MuscleGroup.QUADS]);
+        viewModel.toggleMuscleGroup(MuscleGroup.CHEST);
+        const squat = await saved(viewModel);
+        expect(squat.muscleGroups).toEqual([MuscleGroup.GLUTES, MuscleGroup.QUADS]);
+        expect((await openEditor(squat.id)).current.muscleGroups).toEqual([MuscleGroup.GLUTES, MuscleGroup.QUADS]);
+    });
+});
+
+describe('Exercise list muscle filter', () =>
+{
+    async function saveTagged(name : string, ...muscleGroups : MuscleGroup[]) : Promise<Exercise>
+    {
+        const id = await env.repository.saveExercise(Exercise.uniform({ name, sets: 3, value: 8, weight: 100, muscleGroups }));
+        return (await env.repository.getExercise(id)) as Exercise;
+    }
+
+    it('offers only the groups in use, in the list\'s own order', () =>
+    {
+        const exercises = [new Exercise({ name: 'Squat', muscleGroups: [MuscleGroup.QUADS, MuscleGroup.GLUTES] }), new Exercise({ name: 'Bench', muscleGroups: [MuscleGroup.CHEST] }), new Exercise({ name: 'Mystery' })];
+        expect(groupsInUse(exercises)).toEqual([MuscleGroup.CHEST, MuscleGroup.GLUTES, MuscleGroup.QUADS]);
+        expect(groupsInUse([])).toEqual([]);
+        expect(activeFilter(MuscleGroup.CHEST, [MuscleGroup.CHEST])).toBe(MuscleGroup.CHEST);
+        expect(activeFilter(MuscleGroup.CORE, [MuscleGroup.CHEST])).toBeNull();
+        expect(activeFilter(null, [MuscleGroup.CHEST])).toBeNull();
+    });
+
+    it('narrows a search to one muscle group', () =>
+    {
+        const exercises = [new Exercise({ name: 'Back Squat', muscleGroups: [MuscleGroup.QUADS] }), new Exercise({ name: 'Split Squat', muscleGroups: [MuscleGroup.GLUTES] }), new Exercise({ name: 'Bench' })];
+        expect(filterExercises(exercises, 'squat', MuscleGroup.QUADS).map((exercise) => exercise.name)).toEqual(['Back Squat']);
+        expect(filterExercises(exercises, '', MuscleGroup.GLUTES).map((exercise) => exercise.name)).toEqual(['Split Squat']);
+        expect(filterExercises(exercises, 'bench', MuscleGroup.GLUTES)).toEqual([]);
+        expect(filterExercises(exercises, 'squat', null)).toHaveLength(2);
+    });
+
+    it('filters the list and reports the groups to offer', async () =>
+    {
+        await saveTagged('Bench', MuscleGroup.CHEST, MuscleGroup.TRICEPS);
+        await saveTagged('Squat', MuscleGroup.QUADS);
+        await saveTagged('Mystery');
+        const viewModel = new ExerciseListViewModel(env.repository, env.settings);
+        const all = await firstValue(viewModel.uiState);
+        expect(all.muscleGroups).toEqual([MuscleGroup.CHEST, MuscleGroup.TRICEPS, MuscleGroup.QUADS]);
+        expect([all.exercises.length, all.totalCount, all.muscleFilter]).toEqual([3, 3, null]);
+        viewModel.setMuscleFilter(MuscleGroup.TRICEPS);
+        const filtered = await firstValue(viewModel.uiState);
+        expect([filtered.exercises.map((exercise) => exercise.name), filtered.totalCount, filtered.muscleFilter]).toEqual([['Bench'], 3, MuscleGroup.TRICEPS]);
+        viewModel.setQuery('squ');
+        expect((await firstValue(viewModel.uiState)).exercises).toEqual([]);
+        viewModel.setMuscleFilter(null);
+        expect((await firstValue(viewModel.uiState)).exercises.map((exercise) => exercise.name)).toEqual(['Squat']);
+    });
+
+    // A filter left on after its chip disappeared would hide the whole list with nothing to switch it off.
+    it('drops a filter once no exercise carries its group any more', async () =>
+    {
+        const squat = await saveTagged('Squat', MuscleGroup.QUADS);
+        await saveTagged('Bench', MuscleGroup.CHEST);
+        const viewModel = new ExerciseListViewModel(env.repository, env.settings);
+        viewModel.setMuscleFilter(MuscleGroup.QUADS);
+        expect((await firstValue(viewModel.uiState)).exercises.map((exercise) => exercise.name)).toEqual(['Squat']);
+        await env.repository.saveExercise(squat.copy({ muscleGroups: [] }));
+        const state = await firstValue(viewModel.uiState);
+        expect([state.muscleFilter, state.muscleGroups, state.exercises.map((exercise) => exercise.name)]).toEqual([null, [MuscleGroup.CHEST], ['Bench', 'Squat']]);
+    });
+
+    it('keeps the tags, warm-ups and bodyweight flag on a duplicate', async () =>
+    {
+        const id = await env.repository.saveExercise(new Exercise({ name: 'Dips', bodyweight: true, muscleGroups: [MuscleGroup.CHEST], sets: [new ExerciseSet(5, 0, '', false, null, true), new ExerciseSet(8, 25)] }));
+        const dips = (await env.repository.getExercise(id)) as Exercise;
+        await new ExerciseListViewModel(env.repository, env.settings).duplicate(dips);
+        const copy = (await env.repository.getAllExercises()).find((exercise) => exercise.name === 'Dips (copy)') as Exercise;
+        expect([copy.bodyweight, copy.muscleGroups, copy.sets]).toEqual([true, [MuscleGroup.CHEST], dips.sets]);
+        expect(copy.syncId).not.toBe(dips.syncId);
+    });
+});
+
+describe('Routine editor supersets', () =>
+{
+    async function editorWith(...names : string[]) : Promise<RoutineEditorViewModel>
+    {
+        const exercises : Exercise[] = [];
+        for (const name of names)
+        {
+            exercises.push(await saveExercise(name));
+        }
+        const viewModel = new RoutineEditorViewModel(env.repository);
+        await until(() => viewModel.current, (value) => !value.loading && value.availableExercises.length === names.length);
+        viewModel.setName('Legs');
+        viewModel.addSlots(exercises.map((exercise) => exercise.id));
+        return viewModel;
+    }
+
+    function groups(viewModel : RoutineEditorViewModel) : number[]
+    {
+        return slotGroups(viewModel.current.slots);
+    }
+
+    function names(viewModel : RoutineEditorViewModel) : string[]
+    {
+        return viewModel.current.slots.map((slot) => slot.options.map((option) => option.name).join('/'));
+    }
+
+    it('links neighbours into a superset, grows it into a circuit and splits it again', async () =>
+    {
+        const viewModel = await editorWith('Squat', 'Curl', 'Raise');
+        expect(groups(viewModel)).toEqual([0, 0, 0]);
+        viewModel.linkWithNext(1);
+        expect(groups(viewModel)).toEqual([0, 1, 1]);
+        viewModel.linkWithNext(0);
+        expect(groups(viewModel)).toEqual([1, 1, 1]);
+        viewModel.unlinkFromNext(0);
+        expect(groups(viewModel)).toEqual([0, 1, 1]);
+        // The last slot has nothing below it to link with.
+        viewModel.linkWithNext(2);
+        expect(groups(viewModel)).toEqual([0, 1, 1]);
+    });
+
+    it('saves the links and loads them back for editing', async () =>
+    {
+        const viewModel = await editorWith('Squat', 'Curl', 'Raise');
+        viewModel.linkWithNext(1);
+        viewModel.save();
+        await until(() => viewModel.current, (value) => value.saved);
+        const routine = (await env.repository.getAllRoutines())[0] as Routine;
+        expect(routine.groups).toEqual([0, 1, 1]);
+        const editor = new RoutineEditorViewModel(env.repository, routine.id);
+        await until(() => editor.current, (value) => !value.loading && value.slots.length === 3);
+        expect(groups(editor)).toEqual([0, 1, 1]);
+        editor.unlinkFromNext(1);
+        editor.save();
+        await until(() => editor.current, (value) => value.saved);
+        expect(((await env.repository.getRoutine(routine.id)) as Routine).hasSupersets).toBe(false);
+    });
+
+    it('keeps a superset through a reorder inside it and ends it when a member moves away', async () =>
+    {
+        const viewModel = await editorWith('Curl', 'Raise', 'Squat');
+        viewModel.linkWithNext(0);
+        viewModel.moveSlot(0, 1);
+        expect([names(viewModel), groups(viewModel)]).toEqual([['Raise', 'Curl', 'Squat'], [1, 1, 0]]);
+        viewModel.moveSlot(0, 2);
+        expect([names(viewModel), groups(viewModel)]).toEqual([['Curl', 'Squat', 'Raise'], [0, 0, 0]]);
+    });
+
+    it('takes a slot that is moved into the middle of a superset into it', async () =>
+    {
+        const viewModel = await editorWith('Curl', 'Raise', 'Squat');
+        viewModel.linkWithNext(0);
+        viewModel.moveSlot(2, 1);
+        expect([names(viewModel), groups(viewModel)]).toEqual([['Curl', 'Squat', 'Raise'], [1, 1, 1]]);
+    });
+
+    it('ends a superset that is left with one exercise', async () =>
+    {
+        const viewModel = await editorWith('Curl', 'Raise', 'Squat');
+        viewModel.linkWithNext(0);
+        viewModel.linkWithNext(1);
+        viewModel.removeSlot(1);
+        expect([names(viewModel), groups(viewModel)]).toEqual([['Curl', 'Squat'], [1, 1]]);
+        viewModel.removeSlot(0);
+        expect(groups(viewModel)).toEqual([0]);
+    });
+
+    it('keeps a slot\'s link when its alternatives change, and tidies up when a slot is emptied into another', async () =>
+    {
+        const viewModel = await editorWith('Curl', 'Raise', 'Squat');
+        const [curl, , squat] = viewModel.current.slots.map((slot) => slot.options[0] as Exercise);
+        viewModel.linkWithNext(0);
+        // Squat becomes an alternative to the raise: its own slot goes and the superset stays.
+        viewModel.addOption(1, squat.id);
+        expect([names(viewModel), groups(viewModel)]).toEqual([['Curl', 'Raise/Squat'], [1, 1]]);
+        viewModel.removeOption(1, 0);
+        expect([names(viewModel), groups(viewModel)]).toEqual([['Curl', 'Squat'], [1, 1]]);
+        // The curl moves in as an alternative too, which leaves a single slot and so no superset.
+        viewModel.addOption(1, curl.id);
+        expect([names(viewModel), groups(viewModel)]).toEqual([['Squat/Curl'], [0]]);
+    });
+
+    it('adds new slots on their own, after any superset', async () =>
+    {
+        const viewModel = await editorWith('Curl', 'Raise');
+        viewModel.linkWithNext(0);
+        const lunge = await saveExercise('Lunge');
+        await until(() => viewModel.current, (value) => value.availableExercises.length === 3);
+        viewModel.addSlots([lunge.id]);
+        expect(groups(viewModel)).toEqual([1, 1, 0]);
+    });
+});
+
+describe('Home week summary and usual times', () =>
+{
+    // Today is a Sunday: legs are planned for Sundays and arms for Mondays, starting two weeks ago.
+    async function plan() : Promise<{ legs : Routine; arms : Routine; scheduleId : number }>
+    {
+        const squat = await saveExercise('Squat');
+        const legs = await saveRoutine('Legs', [squat]);
+        const arms = await saveRoutine('Arms', [squat]);
+        const scheduleId = await env.repository.saveSchedule(new Schedule({ name: 'Plan', startDate: today.minusDays(14), days: [[legs], [arms], [], [], [], [], []] }));
+        await env.repository.setActiveSchedule(scheduleId);
+        return { legs, arms, scheduleId };
+    }
+
+    async function finish(routine : Routine, date : LocalDate, durationSeconds : number | null, status : CompletionStatus = CompletionStatus.COMPLETED) : Promise<void>
+    {
+        const times = durationSeconds == null ? undefined : { startedAt: date.toEpochMillisAtStartOfDay(), durationSeconds };
+        await env.repository.recordCompletion(date, null, routine.id, routine.name, status, times);
+    }
+
+    it('measures the week against the plan and counts the streak', async () =>
+    {
+        const { legs, arms } = await plan();
+        await finish(legs, today.minusDays(7), 3000);
+        await finish(arms, today.minusDays(6), 1800);
+        await finish(legs, today, 3300);
+        const state = await firstValue(new HomeViewModel(env.repository, env.settings).uiState);
+        expect(state.week).toEqual({ done: 1, planned: 2, extra: 0, trainingSeconds: 3300, streak: 3 });
+        expect(state.todayRoutines[0]?.usual).toEqual({ seconds: 3150, samples: 2 });
+        expect(state.usualByRoutine.get(arms.id)).toEqual({ seconds: 1800, samples: 1 });
+        expect(state.usualByRoutine.size).toBe(2);
+    });
+
+    it('breaks the streak at a planned workout that was missed', async () =>
+    {
+        const { legs } = await plan();
+        // Last Monday's arms were never done.
+        await finish(legs, today.minusDays(7), 3000);
+        await finish(legs, today, null);
+        const state = await firstValue(new HomeViewModel(env.repository, env.settings).uiState);
+        expect([state.week.streak, state.week.trainingSeconds, state.week.done]).toEqual([1, 0, 1]);
+    });
+
+    it('has no streak without an active schedule, and counts what was trained', async () =>
+    {
+        const squat = await saveExercise('Squat');
+        const legs = await saveRoutine('Legs', [squat]);
+        const before = await firstValue(new HomeViewModel(env.repository, env.settings).uiState);
+        expect(before.week).toEqual({ done: 0, planned: 0, extra: 0, trainingSeconds: 0, streak: null });
+        await finish(legs, today, 1500);
+        const after = await firstValue(new HomeViewModel(env.repository, env.settings).uiState);
+        expect(after.week).toEqual({ done: 0, planned: 0, extra: 1, trainingSeconds: 1500, streak: null });
+        expect(after.usualByRoutine.get(legs.id)).toEqual({ seconds: 1500, samples: 1 });
+    });
+
+    it('updates as soon as a workout is finished', async () =>
+    {
+        const { legs } = await plan();
+        const viewModel = new HomeViewModel(env.repository, env.settings);
+        const seen : number[] = [];
+        const unsubscribe = viewModel.uiState.subscribe((state) => seen.push(state.week.done));
+        await flush();
+        await finish(legs, today, 1200);
+        await flush();
+        unsubscribe();
+        expect([seen[0], seen[seen.length - 1]]).toEqual([0, 1]);
+    });
+
+    it('only takes finished, timed workouts as a routine\'s usual length', () =>
+    {
+        const legs = new Routine({ id: 4, name: 'Legs' });
+        const make = (status : CompletionStatus, durationSeconds : number | null) : WorkoutCompletion =>
+            new WorkoutCompletion({ date: today, scheduleId: null, routineId: 4, routineName: 'Legs', status, completedAt: 0, durationSeconds });
+        expect(usualDurations([legs], [make(CompletionStatus.PARTIAL, 900), make(CompletionStatus.COMPLETED, null)]).size).toBe(0);
+        expect(usualDurations([legs], [make(CompletionStatus.COMPLETED, 2400)]).get(4)).toEqual({ seconds: 2400, samples: 1 });
+    });
+});
+
+describe('Insights, rest charts and late finishes', () =>
+{
+    const at = (base : number, seconds : number) : ExerciseSet => new ExerciseSet(5, 100, '', false, base + seconds * 1000);
+
+    it('feeds the insights tab from logged workouts and sets', async () =>
+    {
+        const id = await env.repository.saveExercise(Exercise.uniform({ name: 'Bench', sets: 3, value: 8, weight: 100, muscleGroups: [MuscleGroup.CHEST] }));
+        const push = await saveRoutine('Push', [(await env.repository.getExercise(id)) as Exercise]);
+        const lastThursday = today.minusDays(3);
+        await env.repository.recordCompletion(lastThursday, null, push.id, 'Push', CompletionStatus.COMPLETED, { startedAt: 1, durationSeconds: 2400 });
+        await env.repository.recordCompletion(today, null, push.id, 'Push', CompletionStatus.COMPLETED, { startedAt: 2, durationSeconds: 3000 });
+        const done = new ExerciseSet(8, 100);
+        await env.repository.recordProgress(entry(id, push.id, 10, [new ExerciseSet(5, 45, '', false, null, true), done, done, done]));
+        await env.repository.recordProgress(new ProgressEntry({ ...entry(id, push.id, 5, [done, done]), date: lastThursday }));
+        const state = await firstValue(new InsightsViewModel(env.repository, env.settings).uiState);
+        expect([state.loading, state.today]).toEqual([false, today]);
+        expect(state.weeks).toHaveLength(8);
+        expect(state.weeks.slice(-2).map((week) => [week.weekStart.toString(), week.seconds, week.workouts])).toEqual([['2026-09-27', 2400, 1], ['2026-10-04', 3000, 1]]);
+        expect(state.routines.map((routine) => [routine.name, routine.workouts.length, routine.usual.seconds, routine.lastSeconds])).toEqual([['Push', 2, 2700, 3000]]);
+        expect(state.muscles).toEqual([{ group: MuscleGroup.CHEST, thisWeek: 3, lastWeek: 2 }]);
+
+        // A week on, this week's sets are last week's.
+        await env.settings.setDateOverride(today.plusDays(7));
+        const later = await firstValue(new InsightsViewModel(env.repository, env.settings).uiState);
+        expect(later.muscles).toEqual([{ group: MuscleGroup.CHEST, thisWeek: 0, lastWeek: 3 }]);
+        expect(later.weeks[later.weeks.length - 1]).toEqual({ weekStart: today.plusDays(7), seconds: 0, workouts: 0 });
+    });
+
+    it('charts the average rest of each timed session', () =>
+    {
+        const base = today.toEpochMillisAtStartOfDay();
+        const timed = entry(1, null, 5, [at(base, 0), at(base, 200), at(base, 400)], 1);
+        const untimed = new ProgressEntry({ ...entry(1, null, 6, [new ExerciseSet(5, 100), new ExerciseSet(5, 100)], 2), date: today.plusDays(1) });
+        expect(buildRestPoints([timed, untimed], new Map())).toEqual([{ date: today, seconds: 200 }]);
+        // In a superset the rest runs from the partner's set, which was done in between.
+        expect(buildRestPoints([timed], new Map([[today.toString(), [base + 120_000, base + 330_000]]]))).toEqual([{ date: today, seconds: 75 }]);
+        // Another day's sets are not this day's neighbours.
+        expect(buildRestPoints([timed], new Map([[today.plusDays(1).toString(), [base + 120_000]]]))).toEqual([{ date: today, seconds: 200 }]);
+    });
+
+    it('leaves a session with only warm-ups out of an exercise\'s charts', () =>
+    {
+        const squat = new Exercise({ id: 1, name: 'Squat' });
+        const onlyWarmups = entry(1, null, 1, [new ExerciseSet(5, 95, '', false, null, true), new ExerciseSet(5, 185, '', true)], 1);
+        const worked = entry(1, null, 2, [new ExerciseSet(5, 95, '', false, null, true), new ExerciseSet(5, 185)], 2);
+        const state = buildExerciseProgress(squat, [onlyWarmups, worked]);
+        expect(state.entries.map((item) => item.id)).toEqual([2]);
+        expect(state.otherMetricCount).toBe(0);
+    });
+
+    it('streams an exercise\'s rests with its superset partner\'s set times', async () =>
+    {
+        const curl = await saveExercise('Curl');
+        const raise = await saveExercise('Raise');
+        const base = today.toEpochMillisAtStartOfDay();
+        await env.repository.recordProgress(entry(curl.id, null, base + 500_000, [at(base, 0), at(base, 200)]));
+        await env.repository.recordProgress(entry(raise.id, null, base + 600_000, [at(base, 120), at(base, 330)]));
+        const state = await firstValue(new ExerciseProgressViewModel(env.repository, curl.id).uiState);
+        expect(state.rests).toEqual([{ date: today, seconds: 80 }]);
+    });
+
+    describe('a workout that was never marked finished', () =>
+    {
+        const yesterday : LocalDate = today.minusDays(1);
+        const evening : number = yesterday.toEpochMillisAtStartOfDay() + 18 * 3_600_000;
+
+        // Legs (squat, then lunge) planned for Saturdays, which is yesterday.
+        async function trainedYesterday(both : boolean) : Promise<{ viewModel : DayDetailViewModel; legs : Routine; scheduleId : number }>
+        {
+            const squat = await saveExercise('Squat');
+            const lunge = await saveExercise('Lunge');
+            const legs = await saveRoutine('Legs', [squat], [lunge]);
+            const scheduleId = await env.repository.saveSchedule(new Schedule({ name: 'Plan', startDate: today.minusDays(14), days: [[], [], [], [], [], [], [legs]] }));
+            await env.repository.setActiveSchedule(scheduleId);
+            const log = (exercise : Exercise, startedAt : number, sets : ExerciseSet[]) : Promise<number> =>
+                env.repository.recordProgress(new ProgressEntry({ ...entry(exercise.id, legs.id, startedAt + 600_000, sets), date: yesterday, scheduleId, startedAt, durationSeconds: 600 }));
+            await log(squat, evening, [at(evening, 120), at(evening, 540)]);
+            if (both)
+            {
+                await log(lunge, evening + 700_000, [at(evening, 900), at(evening, 1500)]);
+            }
+            return { viewModel: new DayDetailViewModel(env.repository, env.settings, yesterday), legs, scheduleId };
+        }
+
+        it('can be marked finished from the day log, timed from its logged sets', async () =>
+        {
+            const { viewModel, legs, scheduleId } = await trainedYesterday(false);
+            const before = await firstValue(viewModel.uiState);
+            const section = before.sections[0] as RoutineSection;
+            expect([section.status, section.routineExists, allSlotsLogged(section)]).toEqual([null, true, false]);
+            expect(canMarkFinished(section, yesterday, today)).toBe(true);
+            await viewModel.markFinished(section, before.scheduleId);
+            const [completion] = await env.repository.getCompletionsForDate(yesterday);
+            expect([completion.status, completion.startedAt, completion.completedAt, completion.durationSeconds]).toEqual([CompletionStatus.PARTIAL, evening, evening + 540_000, 540]);
+            expect([completion.scheduleId, completion.routineId, completion.routineName]).toEqual([scheduleId, legs.id, 'Legs']);
+            await flush();
+            const after = await firstValue(viewModel.uiState);
+            expect(after.sections[0]?.status).toBe(CompletionStatus.PARTIAL);
+            expect(canMarkFinished(after.sections[0] as RoutineSection, yesterday, today)).toBe(false);
+        });
+
+        it('counts as completed when nothing of the routine was left undone', async () =>
+        {
+            const { viewModel } = await trainedYesterday(true);
+            const state = await firstValue(viewModel.uiState);
+            const section = state.sections[0] as RoutineSection;
+            expect(allSlotsLogged(section)).toBe(true);
+            await viewModel.markFinished(section, state.scheduleId);
+            const [completion] = await env.repository.getCompletionsForDate(yesterday);
+            expect([completion.status, completion.startedAt, completion.completedAt, completion.durationSeconds]).toEqual([CompletionStatus.COMPLETED, evening, evening + 1_500_000, 1500]);
+        });
+
+        it('is offered only for an earlier day, a routine that still exists and something logged', async () =>
+        {
+            const { viewModel, legs } = await trainedYesterday(false);
+            const section = (await firstValue(viewModel.uiState)).sections[0] as RoutineSection;
+            expect(canMarkFinished(section, today, today)).toBe(false);
+            expect(canMarkFinished({ ...section, logged: [] }, yesterday, today)).toBe(false);
+            expect(canMarkFinished({ ...section, status: CompletionStatus.SKIPPED }, yesterday, today)).toBe(false);
+            await env.repository.deleteRoutine(legs.id);
+            await flush();
+            const orphaned = await firstValue(viewModel.uiState);
+            expect(orphaned.sections.every((item) => !canMarkFinished(item, yesterday, today))).toBe(true);
+        });
+
+        it('gets the time of the marking when its sets carry no times', async () =>
+        {
+            const squat = await saveExercise('Squat');
+            const legs = await saveRoutine('Legs', [squat]);
+            await env.repository.recordProgress(new ProgressEntry({ ...entry(squat.id, legs.id, 5, [new ExerciseSet(5, 100)]), date: yesterday }));
+            const viewModel = new DayDetailViewModel(env.repository, env.settings, yesterday);
+            const state = await firstValue(viewModel.uiState);
+            await viewModel.markFinished(state.sections[0] as RoutineSection, state.scheduleId);
+            const [completion] = await env.repository.getCompletionsForDate(yesterday);
+            expect([completion.status, completion.startedAt, completion.durationSeconds, completion.completedAt]).toEqual([CompletionStatus.COMPLETED, null, null, env.clock.now()]);
+        });
+    });
+
+    it('corrects when a finished workout ended', async () =>
+    {
+        const squat = await saveExercise('Squat');
+        const legs = await saveRoutine('Legs', [squat]);
+        const startedAt = new Date(2026, 9, 4, 18, 0, 0).getTime();
+        // Marked done four hours after it began, though it was over within the hour.
+        await env.repository.recordCompletion(today, null, legs.id, 'Legs', CompletionStatus.COMPLETED, { startedAt, durationSeconds: 4 * 3600 }, startedAt + 4 * 3_600_000);
+        const viewModel = new DayDetailViewModel(env.repository, env.settings, today);
+        const completion = (await firstValue(viewModel.uiState)).sections[0]?.completion as WorkoutCompletion;
+        const now = startedAt + 5 * 3_600_000;
+        expect(viewModel.endAt(completion, { hour: 17, minute: 0 }, now)).toBeNull();
+        expect(viewModel.endAt(completion, { hour: 23, minute: 30 }, now)).toBeNull();
+        const moved = viewModel.endAt(completion, { hour: 18, minute: 50 }, now);
+        expect(moved).toEqual({ completedAt: startedAt + 3_000_000, durationSeconds: 3000 });
+        await viewModel.moveEnd(completion, moved as MovedEnd);
+        await flush();
+        const after = (await firstValue(viewModel.uiState)).sections[0]?.completion as WorkoutCompletion;
+        expect([after.startedAt, after.completedAt, after.durationSeconds, after.status]).toEqual([startedAt, startedAt + 3_000_000, 3000, CompletionStatus.COMPLETED]);
+    });
+
+    it('cannot move the end of a workout that was logged without a clock', async () =>
+    {
+        const squat = await saveExercise('Squat');
+        const legs = await saveRoutine('Legs', [squat]);
+        await env.repository.recordCompletion(today, null, legs.id, 'Legs', CompletionStatus.COMPLETED);
+        const viewModel = new DayDetailViewModel(env.repository, env.settings, today);
+        const completion = (await firstValue(viewModel.uiState)).sections[0]?.completion as WorkoutCompletion;
+        expect(viewModel.endAt(completion, { hour: 8, minute: 0 }, env.clock.now())).toBeNull();
     });
 });

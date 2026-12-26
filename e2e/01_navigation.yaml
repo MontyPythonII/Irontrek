@@ -13,7 +13,12 @@ name: Navigation and sample data
 - runFlow: subflows/load_sample.yaml
 - assertVisible: "Iron Trek"
 - assertVisible: "Hypertrophy Block A"
-- assertVisible: "UPCOMING"
+# With a schedule active Home opens on the week summary, which pushes the day's plan and what comes after it down.
+- assertVisible:
+    id: "weekCard"
+- scrollUntilVisible:
+    element: "UPCOMING"
+    direction: DOWN
 
 - tapOn:
     id: "tab-Exercises"
@@ -26,7 +31,11 @@ name: Navigation and sample data
     id: "tab-Routines"
 - assertVisible:
     id: "routineCard-Core & Mobility"
-- assertVisible: "Push Day"
+# The list is alphabetical, so Push Day is near its end and can be below the fold.
+- scrollUntilVisible:
+    element:
+      id: "routineCard-Push Day"
+    direction: DOWN
 
 - tapOn:
     id: "tab-Schedules"

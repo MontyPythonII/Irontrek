@@ -2,7 +2,7 @@ import { parseIntOrNull } from './NumberFormat';
 
 /*
  * Durations
- * Reads a minutes and seconds pair typed by the user. The exercise editor and the duration dialog share this reader and its limit, so a time one of them accepts is never rejected or cut short by the other.
+ * Reads the times a user types: a minutes and seconds pair, and a time of day. The exercise editor and the duration dialog share the first reader and its limit, so a time one of them accepts is never rejected or cut short by the other.
  */
 
 // The longest time a three-digit minutes field next to a seconds field can show: 999:59.
@@ -36,4 +36,45 @@ export function secondsField(totalSeconds : number) : string
 function wholeNumber(text : string) : number
 {
     return parseIntOrNull(text.trim()) ?? 0;
+}
+
+/*
+ * ClockTime
+ * A time of day on the 24-hour clock.
+ */
+export interface ClockTime
+{
+    readonly hour : number;
+    readonly minute : number;
+}
+
+/*
+ * ClockFields
+ * A time of day as it is typed on a 12-hour clock: the hour, the minute, and which half of the day.
+ */
+export interface ClockFields
+{
+    readonly hour : string;
+    readonly minute : string;
+    readonly pm : boolean;
+}
+
+// The fields a moment starts out as, in the phone's own time zone: 18:05 is "6", "05", PM.
+export function clockFields(epochMillis : number) : ClockFields
+{
+    const date = new Date(epochMillis);
+    const hours = date.getHours();
+    return { hour: String(hours % 12 === 0 ? 12 : hours % 12), minute: String(date.getMinutes()).padStart(2, '0'), pm: hours >= 12 };
+}
+
+// Reads a typed 12-hour time. Null unless the hour is 1 to 12 and the minute 0 to 59; a blank minute means on the hour. Twelve is the odd one out: 12 AM is midnight and 12 PM is noon.
+export function clockTime(fields : ClockFields) : ClockTime | null
+{
+    const hour = parseIntOrNull(fields.hour.trim());
+    const minute = fields.minute.trim().length === 0 ? 0 : parseIntOrNull(fields.minute.trim());
+    if (hour == null || minute == null || hour < 1 || hour > 12 || minute < 0 || minute > 59)
+    {
+        return null;
+    }
+    return { hour: (hour % 12) + (fields.pm ? 12 : 0), minute };
 }

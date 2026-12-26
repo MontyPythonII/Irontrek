@@ -17,7 +17,7 @@ import { withAlpha } from '../theme/ColorMath';
 import { useAppTheme } from '../theme/AppTheme';
 import { AppIcons } from '../theme/Icons';
 import { BarChart, LineChart } from './charts/Charts';
-import { ExerciseProgressViewModel, initialExerciseProgressState } from './ProgressViewModels';
+import { ExerciseProgressViewModel, initialExerciseProgressState, RestPoint } from './ProgressViewModels';
 
 export function totalTitle(metric : ExerciseMetric) : string
 {
@@ -51,7 +51,8 @@ export function summaryFigures(exercise : Exercise, entries : readonly ProgressE
     {
         return { headlineLabel: '', headlineValue: '', recordLabel: '', showEpley: false };
     }
-    if (exercise.metric === ExerciseMetric.REPS && hasWeight)
+    // A one-rep max needs the whole load. A bodyweight exercise only records what was added to the body, so an estimate from that would be far too low.
+    if (exercise.metric === ExerciseMetric.REPS && hasWeight && !exercise.bodyweight)
     {
         const record = Math.max(...entries.map((entry) => ProgressStats.bestOneRepMax(entry)));
         return {
@@ -70,9 +71,15 @@ export function summaryFigures(exercise : Exercise, entries : readonly ProgressE
     };
 }
 
+// What the weight is called for an exercise: the weight lifted, or what was added to the body.
+export function weightTitle(exercise : Exercise) : string
+{
+    return exercise.bodyweight ? 'Added weight' : 'Weight';
+}
+
 /*
  * ExerciseProgressScreen
- * Charts for one exercise: a summary card with the current and record values, then weight or primary-metric trend, total work per session, sets per session, and volume for weighted rep work.
+ * Charts for one exercise: a summary card with the current and record values, then weight or primary-metric trend, total work per session, sets per session, volume for weighted rep work, and the average rest between sets for the sessions that were timed.
  */
 export function ExerciseProgressScreen() : React.JSX.Element
 {
@@ -103,7 +110,7 @@ export function ExerciseProgressScreen() : React.JSX.Element
                 />
             );
         }
-        return <ProgressCharts exercise={state.exercise} entries={state.entries} leftOutNote={leftOut} />;
+        return <ProgressCharts exercise={state.exercise} entries={state.entries} rests={state.rests} leftOutNote={leftOut} />;
     };
 
     return (
@@ -120,7 +127,15 @@ export function otherMetricNote(exercise : Exercise, count : number) : string
     return `${Formatters.count(count, 'earlier session')} logged before this exercise was measured in ${metric} ${count === 1 ? 'is' : 'are'} not charted.`;
 }
 
-function ProgressCharts({ exercise, entries, leftOutNote } : { exercise : Exercise; entries : ProgressEntry[]; leftOutNote : string | null }) : React.JSX.Element
+interface ProgressChartsProps
+{
+    exercise : Exercise;
+    entries : ProgressEntry[];
+    rests : RestPoint[];
+    leftOutNote : string | null;
+}
+
+function ProgressCharts({ exercise, entries, rests, leftOutNote } : ProgressChartsProps) : React.JSX.Element
 {
     const theme = useAppTheme();
     const [showWeight, setShowWeight] = useState<boolean>(true);
@@ -131,7 +146,7 @@ function ProgressCharts({ exercise, entries, leftOutNote } : { exercise : Exerci
 
     const modeToggle = hasWeight ? (
         <SegmentedRow
-            options={[{ value: true, label: 'Weight', key: 'weight' }, { value: false, label: exercise.metric.displayName, key: 'metric' }]}
+            options={[{ value: true, label: weightTitle(exercise), key: 'weight' }, { value: false, label: exercise.metric.displayName, key: 'metric' }]}
             selected={showWeight}
             onSelect={setShowWeight}
             testIDPrefix="chartMode"
@@ -143,7 +158,7 @@ function ProgressCharts({ exercise, entries, leftOutNote } : { exercise : Exerci
             <SummaryCard exercise={exercise} entries={entries} hasWeight={hasWeight} />
 
             <ChartCard
-                title={weightMode ? 'Weight' : exercise.metric.displayName}
+                title={weightMode ? weightTitle(exercise) : exercise.metric.displayName}
                 subtitle={weightMode ? `Max and average per session (${unit.label})` : 'Best set per session'}
                 trailing={modeToggle}
             >
@@ -208,7 +223,7 @@ function ProgressCharts({ exercise, entries, leftOutNote } : { exercise : Exerci
             </ChartCard>
 
             {hasWeight && exercise.metric === ExerciseMetric.REPS ? (
-                <ChartCard title="Volume" subtitle={`Reps × weight per session (${unit.label})`}>
+                <ChartCard title="Volume" subtitle={`Reps × ${weightTitle(exercise).toLowerCase()} per session (${unit.label})`}>
                     <LineChart
                         series={[{ values: entries.map((entry) => ProgressStats.totalVolume(entry)), color: theme.colors.secondary, fill: true }]}
                         xLabels={labels}
@@ -220,6 +235,24 @@ function ProgressCharts({ exercise, entries, leftOutNote } : { exercise : Exerci
                             return entry == null ? '' : `${Formatters.compactNumber(ProgressStats.totalVolume(entry))} ${unit.label}`;
                         }}
                         testID="volumeChart"
+                    />
+                </ChartCard>
+            ) : null}
+
+            {rests.length > 0 ? (
+                <ChartCard title="Rest" subtitle="Average rest between sets per timed session">
+                    <LineChart
+                        series={[{ values: rests.map((rest) => rest.seconds), color: theme.colors.primary, fill: true }]}
+                        xLabels={rests.map((rest) => Formatters.shortDate(rest.date))}
+                        minimumPadding={15}
+                        yLabel={(value) => Formatters.clock(value)}
+                        height={170}
+                        tooltip={(index) =>
+                        {
+                            const rest = rests[index];
+                            return rest == null ? '' : `${Formatters.shortDate(rest.date)} · avg rest ${Formatters.elapsed(rest.seconds)}`;
+                        }}
+                        testID="restChart"
                     />
                 </ChartCard>
             ) : null}
@@ -253,8 +286,8 @@ function SummaryCard({ exercise, entries, hasWeight } : { exercise : Exercise; e
             <View style={styles.statRow}>
                 {hasWeight ? (
                     <>
-                        <StatColumn value={Formatters.weight(ProgressStats.maxWeight(latest), exercise.weightUnit)} caption="Latest max" valueColor={onHero} captionColor={caption} />
-                        <StatColumn value={Formatters.weight(Math.max(...entries.map((entry) => ProgressStats.maxWeight(entry))), exercise.weightUnit)} caption="PR weight" valueColor={onHero} captionColor={caption} />
+                        <StatColumn value={Formatters.load(ProgressStats.maxWeight(latest), exercise.weightUnit, exercise.bodyweight)} caption="Latest max" valueColor={onHero} captionColor={caption} />
+                        <StatColumn value={Formatters.load(Math.max(...entries.map((entry) => ProgressStats.maxWeight(entry))), exercise.weightUnit, exercise.bodyweight)} caption="PR weight" valueColor={onHero} captionColor={caption} />
                     </>
                 ) : (
                     <StatColumn value={Formatters.metricValue(exercise.metric, ProgressStats.totalValue(latest), exercise.distanceUnit)} caption="Latest total" valueColor={onHero} captionColor={caption} />

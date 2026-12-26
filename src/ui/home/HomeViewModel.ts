@@ -2,6 +2,10 @@ import { combineObservables, distinctObservable, mapObservable, Observable, swit
 import { WorkoutRepository } from '../../data/repository/WorkoutRepository';
 import { SettingsRepository } from '../../data/settings/SettingsRepository';
 import * as DayStatus from '../../domain/logic/DayStatus';
+import * as TimeInsights from '../../domain/logic/TimeInsights';
+import { UsualDuration } from '../../domain/logic/TimeInsights';
+import * as WeekSummaries from '../../domain/logic/WeekSummary';
+import { EMPTY_WEEK, WeekSummary } from '../../domain/logic/WeekSummary';
 import { LocalDate } from '../../domain/model/LocalDate';
 import { Routine } from '../../domain/model/Routine';
 import { Schedule } from '../../domain/model/Schedule';
@@ -11,13 +15,14 @@ import { Disposable } from '../common/AppContext';
 
 /*
  * TodayRoutine
- * One of today's scheduled routines together with its recorded outcome, how long the workout ran when that was timed, and whether a paused session is waiting to be resumed.
+ * One of today's scheduled routines together with its recorded outcome, how long the workout ran when that was timed, how long the routine usually takes, and whether a paused session is waiting to be resumed.
  */
 export interface TodayRoutine
 {
     routine : Routine;
     status : CompletionStatus | null;
     durationSeconds : number | null;
+    usual : UsualDuration | null;
     inProgress : boolean;
 }
 
@@ -33,7 +38,7 @@ export interface UpcomingDay
 
 /*
  * HomeUiState
- * Everything the dashboard renders, derived reactively from the active schedule, today's completions, and settings.
+ * Everything the dashboard renders, derived reactively from the active schedule, the logged workouts, and settings. usualByRoutine holds how long each routine usually takes, by routine id, for the ones that have been timed.
  */
 export interface HomeUiState
 {
@@ -44,6 +49,8 @@ export interface HomeUiState
     extraCompletions : WorkoutCompletion[];
     upcoming : UpcomingDay[];
     allRoutines : Routine[];
+    week : WeekSummary;
+    usualByRoutine : ReadonlyMap<number, UsualDuration>;
     dateOverridden : boolean;
     showDescriptions : boolean;
 }
@@ -58,9 +65,26 @@ export function initialHomeState() : HomeUiState
         extraCompletions: [],
         upcoming: [],
         allRoutines: [],
+        week: EMPTY_WEEK,
+        usualByRoutine: new Map(),
         dateOverridden: false,
         showDescriptions: true
     };
+}
+
+// How long each routine usually takes, for the routines that have a finished, timed workout.
+export function usualDurations(routines : readonly Routine[], completions : readonly WorkoutCompletion[]) : Map<number, UsualDuration>
+{
+    const result = new Map<number, UsualDuration>();
+    for (const routine of routines)
+    {
+        const usual = TimeInsights.usualDuration(routine, completions);
+        if (usual != null)
+        {
+            result.set(routine.id, usual);
+        }
+    }
+    return result;
 }
 
 interface HomeInputs
@@ -97,13 +121,16 @@ export class HomeViewModel implements Disposable
         return combineObservables(
             [
                 this.repository.observeActiveSchedule(),
-                this.repository.observeCompletionsForDate(today),
+                this.repository.observeCompletions(),
                 this.repository.observeSessionRoutineIds(today),
                 this.repository.observeRoutines()
             ] as const,
-            (schedule, completions, sessionRoutineIds, routines) : HomeUiState =>
+            (schedule, allCompletions, sessionRoutineIds, routines) : HomeUiState =>
             {
+                const completions = allCompletions.filter((completion) => completion.date.equals(today));
                 const scheduledToday = schedule?.routinesFor(today) ?? [];
+                // Today's routines come from the schedule and the quick-start list from the library, so the usual times cover both.
+                const usualByRoutine = usualDurations([...routines, ...scheduledToday], allCompletions);
                 const todayRoutines = scheduledToday.map((routine) : TodayRoutine =>
                 {
                     const completion = DayStatus.completionFor(routine, completions);
@@ -111,6 +138,7 @@ export class HomeViewModel implements Disposable
                         routine,
                         status: completion?.status ?? null,
                         durationSeconds: completion?.durationSeconds ?? null,
+                        usual: usualByRoutine.get(routine.id) ?? null,
                         inProgress: sessionRoutineIds.has(routine.id)
                     };
                 });
@@ -122,6 +150,8 @@ export class HomeViewModel implements Disposable
                     extraCompletions: unplannedCompletions(completions, scheduledToday),
                     upcoming: buildUpcoming(schedule, today),
                     allRoutines: routines,
+                    week: WeekSummaries.summarise(schedule, allCompletions, today),
+                    usualByRoutine,
                     dateOverridden: input.dateOverridden,
                     showDescriptions: input.showDescriptions
                 };

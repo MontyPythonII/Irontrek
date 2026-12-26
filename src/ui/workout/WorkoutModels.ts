@@ -345,6 +345,12 @@ export interface TimeCheck
     readonly askedAt : number;
 }
 
+// The open "When did you finish?" question: asked when the workout is being marked done long after its last set, which was probably when it really ended.
+export interface FinishCheck
+{
+    readonly lastSetAt : number;
+}
+
 export interface WorkoutUiStateFields
 {
     loading : boolean;
@@ -363,11 +369,12 @@ export interface WorkoutUiStateFields
     startedAt : number | null;
     clock : Stopwatch;
     timeCheck : TimeCheck | null;
+    finishCheck : FinishCheck | null;
 }
 
 /*
  * WorkoutUiState
- * Everything the active workout screen renders. finishing is true while "Finish workout" is being saved, and error is the message of a save that failed, shown until dismissed. startedAt is when this workout was first opened and clock is how long it has been open since, which is the elapsed time shown at the top. timeCheck is the timed set currently being asked about.
+ * Everything the active workout screen renders. finishing is true while "Finish workout" is being saved, and error is the message of a save that failed, shown until dismissed. startedAt is when this workout was first opened and clock is how long it has been open since, which is the elapsed time shown at the top. timeCheck is the timed set currently being asked about, and finishCheck the question of when a workout that is being marked done late really ended.
  */
 export class WorkoutUiState implements WorkoutUiStateFields
 {
@@ -387,6 +394,7 @@ export class WorkoutUiState implements WorkoutUiStateFields
     readonly startedAt : number | null;
     readonly clock : Stopwatch;
     readonly timeCheck : TimeCheck | null;
+    readonly finishCheck : FinishCheck | null;
 
     constructor(init : Partial<WorkoutUiStateFields> = {})
     {
@@ -406,6 +414,7 @@ export class WorkoutUiState implements WorkoutUiStateFields
         this.startedAt = init.startedAt ?? null;
         this.clock = init.clock ?? Stopwatch.ZERO;
         this.timeCheck = init.timeCheck ?? null;
+        this.finishCheck = init.finishCheck ?? null;
     }
 
     copy(changes : Partial<WorkoutUiStateFields>) : WorkoutUiState
@@ -427,6 +436,7 @@ export class WorkoutUiState implements WorkoutUiStateFields
             startedAt: this.startedAt,
             clock: this.clock,
             timeCheck: this.timeCheck,
+            finishCheck: this.finishCheck,
             ...changes
         });
     }

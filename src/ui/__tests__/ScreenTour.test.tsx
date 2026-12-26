@@ -119,6 +119,8 @@ describe.each([
         await pressTab('Progress');
         await expectScreen('progressScreen', scheme.background);
         await pressId('progressTab-Exercises');
+        await pressId('progressTab-Insights');
+        expect(await screen.findByText('Nothing to show yet', {}, WAIT)).toBeTruthy();
         await pressId('progressTab-Calendar');
 
         await pressTab('Home');

@@ -1314,6 +1314,172 @@ describe('ActiveWorkoutController warm-up sets', () =>
     });
 });
 
+describe('ActiveWorkoutController finishing late', () =>
+{
+    const LATE : number = 15 * 60_000;
+
+    // requestFinish and the answer to its question start the save without handing back a promise, so the test waits for the outcome.
+    async function finished(controller : ActiveWorkoutController) : Promise<void>
+    {
+        for (let attempt = 0; attempt < 50 && !controller.current.finished; attempt++)
+        {
+            await flush();
+        }
+        expect(controller.current.finished).toBe(true);
+    }
+
+    // Opens the lifting routine and logs both bench sets, the second a minute after the first.
+    async function trained() : Promise<ActiveWorkoutController>
+    {
+        const controller = await open((await liftRoutine()).id);
+        controller.beginExercise(0);
+        controller.completeSet(0, 0);
+        await pass(60_000);
+        controller.completeSet(0, 1);
+        return controller;
+    }
+
+    it('finishes straight away while the last set is recent', async () =>
+    {
+        const controller = await trained();
+        await pass(LATE - 1000);
+        controller.requestFinish();
+        expect(controller.current.finishCheck).toBeNull();
+        await finished(controller);
+        const [completion] = await env.repository.getCompletionsForDate(today);
+        expect([completion.completedAt, completion.durationSeconds]).toEqual([START + 60_000 + LATE - 1000, 60 + (LATE - 1000) / 1000]);
+    });
+
+    it('asks when the workout ended once the last set is a while back', async () =>
+    {
+        const controller = await trained();
+        await pass(LATE);
+        controller.requestFinish();
+        expect(controller.current.finishCheck).toEqual({ lastSetAt: START + 60_000 });
+        expect([controller.current.finishing, controller.current.finished]).toEqual([false, false]);
+        expect(await env.repository.getCompletionsForDate(today)).toHaveLength(0);
+    });
+
+    it('ends the workout and its open exercise at the last set when told so', async () =>
+    {
+        const controller = await trained();
+        await pass(3 * 3_600_000);
+        controller.requestFinish();
+        controller.answerFinishCheck(true);
+        await finished(controller);
+        expect(controller.current.finishCheck).toBeNull();
+        const [completion] = await env.repository.getCompletionsForDate(today);
+        expect([completion.startedAt, completion.completedAt, completion.durationSeconds, completion.status]).toEqual([START, START + 60_000, 60, CompletionStatus.PARTIAL]);
+        const [logged] = await env.repository.getAllProgress();
+        expect([logged.startedAt, logged.completedAt, logged.durationSeconds]).toEqual([START, START + 60_000, 60]);
+        expect(controller.elapsedSeconds()).toBe(60);
+        expect(controller.current.slots[0].active.clock).toEqual(new Stopwatch(60_000, null));
+    });
+
+    it('counts the time since when the workout is said to end now', async () =>
+    {
+        const controller = await trained();
+        await pass(LATE);
+        controller.requestFinish();
+        controller.answerFinishCheck(false);
+        await finished(controller);
+        const [completion] = await env.repository.getCompletionsForDate(today);
+        expect([completion.completedAt, completion.durationSeconds]).toEqual([START + 60_000 + LATE, 60 + LATE / 1000]);
+    });
+
+    it('leaves the workout open when the question is closed without an answer', async () =>
+    {
+        const controller = await trained();
+        await pass(LATE);
+        controller.requestFinish();
+        controller.dismissFinishCheck();
+        await flush();
+        expect([controller.current.finishCheck, controller.current.finished, controller.current.finishing]).toEqual([null, false, false]);
+        expect(await env.repository.getCompletionsForDate(today)).toHaveLength(0);
+        // Asking again brings the question back.
+        controller.requestFinish();
+        expect(controller.current.finishCheck).not.toBeNull();
+    });
+
+    it('does not count the time a closed workout\'s clock ran after its last set', async () =>
+    {
+        const routine = await liftRoutine();
+        const first = await open(routine.id);
+        first.beginExercise(0);
+        await pass(60_000);
+        first.completeSet(0, 0);
+        // The screen stays open for another two minutes before the workout is left, forgotten, and found again hours later.
+        await pass(120_000);
+        first.dispose();
+        await first.whenIdle();
+        await pass(4 * 3_600_000);
+        const second = await open(routine.id);
+        expect(second.elapsedSeconds()).toBe(180);
+        second.requestFinish();
+        expect(second.current.finishCheck).toEqual({ lastSetAt: START + 60_000 });
+        second.answerFinishCheck(true);
+        await finished(second);
+        const [completion] = await env.repository.getCompletionsForDate(today);
+        expect([completion.startedAt, completion.completedAt, completion.durationSeconds]).toEqual([START, START + 60_000, 60]);
+        const [logged] = await env.repository.getAllProgress();
+        expect([logged.completedAt, logged.durationSeconds]).toEqual([START + 60_000, 60]);
+        expect(second.elapsedSeconds()).toBe(60);
+    });
+
+    it('does not ask about a workout in which no set was logged', async () =>
+    {
+        const controller = await open((await liftRoutine()).id);
+        await pass(LATE * 2);
+        controller.requestFinish();
+        expect(controller.current.finishCheck).toBeNull();
+        await finished(controller);
+        expect((await env.repository.getCompletionsForDate(today)).map((completion) => completion.status)).toEqual([CompletionStatus.SKIPPED]);
+    });
+
+    it('ignores the sets of an exercise that was skipped afterwards', async () =>
+    {
+        const controller = await open((await liftRoutine()).id);
+        controller.beginExercise(0);
+        controller.completeSet(0, 0);
+        controller.skipExercise(0);
+        await pass(LATE * 2);
+        controller.requestFinish();
+        expect(controller.current.finishCheck).toBeNull();
+        await finished(controller);
+    });
+
+    it('never ends a workout before it began or after now', async () =>
+    {
+        const early = await trained();
+        await pass(LATE);
+        await early.finishWorkout(START - 500_000);
+        const [first] = await env.repository.getCompletionsForDate(today);
+        expect([first.completedAt, first.durationSeconds]).toEqual([START, 0]);
+
+        const late = await open((await liftRoutine()).id);
+        late.beginExercise(0);
+        late.completeSet(0, 0);
+        await pass(30_000);
+        await late.finishWorkout(Date.now() + 500_000);
+        const completions = await env.repository.getCompletionsForDate(today);
+        expect(completions[completions.length - 1].completedAt).toBe(Date.now());
+    });
+
+    it('is asked once: a second tap while the question is open changes nothing', async () =>
+    {
+        const controller = await trained();
+        await pass(LATE);
+        controller.requestFinish();
+        const check = controller.current.finishCheck;
+        controller.requestFinish();
+        expect(controller.current.finishCheck).toEqual(check);
+        controller.answerFinishCheck(true);
+        controller.answerFinishCheck(false);
+        await finished(controller);
+        expect((await env.repository.getCompletionsForDate(today)).map((completion) => completion.completedAt)).toEqual([START + 60_000]);
+    });
+});
+
 describe('SessionCodec', () =>
 {
     const pullUps = Exercise.uniform({ name: 'Pull-ups', sets: 2, value: 8, weight: 0 }).copy({ id: 10 });

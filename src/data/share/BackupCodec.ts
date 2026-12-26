@@ -5,7 +5,7 @@ import { DAYS_PER_WEEK, Schedule } from '../../domain/model/Schedule';
 import { ProgressEntry, WorkoutCompletion } from '../../domain/model/Tracking';
 import { CompletionStatus } from '../../domain/model/Units';
 import { EMPTY_ARRAY, JsonArray, JsonObject } from './JsonReader';
-import { exerciseFromJson, exerciseToJson, parseOptionalDate, progressBodyFromJson, progressBodyToJson, timesFromJson, timesToJson } from './ShareCodec';
+import { exerciseFromJson, exerciseToJson, parseOptionalDate, progressBodyFromJson, progressBodyToJson, slotGroupFromJson, slotGroupToJson, timesFromJson, timesToJson } from './ShareCodec';
 
 /*
  * Serialises the whole database to readable JSON for backup files and reads it back. Routines and schedules reference exercises and routines by id rather than embedding copies, keeping files small and relationships exact. The format matches the original app's so backups move freely between the two; the optional fields this app adds (uid, which keeps shared plans linked across a restore, and the workout times) are ignored by the original.
@@ -84,7 +84,7 @@ function routineToJson(routine : Routine) : object
         id: routine.id,
         name: routine.name,
         description: routine.description,
-        slots: routine.slots.map((slot) => ({ preferred: slot.safePreferredIndex, exerciseIds: slot.options.map((option) => option.id) }))
+        slots: routine.slots.map((slot) => ({ preferred: slot.safePreferredIndex, exerciseIds: slot.options.map((option) => option.id), ...slotGroupToJson(slot) }))
     }, routine.syncId);
 }
 
@@ -113,7 +113,7 @@ function routineFromJson(json : JsonObject, exerciseById : ReadonlyMap<number, E
                 return null;
             }
             const limit = Math.min(options.length, MAX_SLOT_OPTIONS) - 1;
-            return new RoutineSlot(options.slice(0, MAX_SLOT_OPTIONS), Math.min(Math.max(slotJson.optInt('preferred', 0), 0), limit));
+            return new RoutineSlot(options.slice(0, MAX_SLOT_OPTIONS), Math.min(Math.max(slotJson.optInt('preferred', 0), 0), limit), slotGroupFromJson(slotJson));
         })
         .filter((slot) : slot is RoutineSlot => slot != null);
     return new Routine({ id: json.optLong('id', 0), syncId: json.optString('uid', ''), name: json.optString('name', 'Routine'), description: json.optString('description', ''), slots });

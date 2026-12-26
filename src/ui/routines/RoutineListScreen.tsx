@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { FlatList, StyleSheet, View } from 'react-native';
 import { Button, FAB, Text } from 'react-native-paper';
 import * as Formatters from '../../domain/logic/Formatters';
+import * as Supersets from '../../domain/logic/Supersets';
 import { Routine } from '../../domain/model/Routine';
 import { useAppContainer, useObservable, useViewModel } from '../common/AppContext';
 import { reportFailure } from '../common/Reporting';
@@ -16,7 +17,7 @@ import { initialRoutineListState, RoutineListViewModel } from './RoutineListView
 
 /*
  * RoutineListScreen
- * Routine library. Cards preview every slot, marking slots that offer a choice of exercises, and can start, edit, duplicate, share, or delete a routine.
+ * Routine library. Cards preview every slot, marking slots that offer a choice of exercises and exercises linked into supersets or circuits, and can start, edit, duplicate, share, or delete a routine.
  */
 export function RoutineListScreen() : React.JSX.Element
 {
@@ -107,9 +108,21 @@ interface RoutineCardProps
     onDelete : () => void;
 }
 
+// The routine's exercises in order. A slot's choices are joined with a slash, and exercises done back to back with a plus, so a superset reads as one step of the routine.
 export function slotPreview(routine : Routine) : string
 {
-    return routine.slots.map((slot) => slot.hasAlternatives ? slot.options.map((option) => option.name).join(' / ') : slot.primary.name).join(' · ');
+    const groups = routine.groups;
+    return routine.slots
+        .map((slot) => slot.hasAlternatives ? slot.options.map((option) => option.name).join(' / ') : slot.primary.name)
+        .map((name, index) => index === 0 ? name : `${Supersets.isLinkedToNext(groups, index - 1) ? ' + ' : ' · '}${name}`)
+        .join('');
+}
+
+// What a routine's card says about the exercises it links: "1 superset", "2 circuits". One entry per kind, since a routine can have both.
+export function blockChips(routine : Routine) : string[]
+{
+    const kinds = Supersets.blocks(routine.groups).map((block) => Supersets.blockLabel(block.length).toLowerCase());
+    return [...new Set(kinds)].map((kind) => Formatters.count(kinds.filter((other) => other === kind).length, kind));
 }
 
 function RoutineCard({ index, routine, showDescription, onStart, onEdit, onDuplicate, onShare, onDelete } : RoutineCardProps) : React.JSX.Element
@@ -141,6 +154,7 @@ function RoutineCard({ index, routine, showDescription, onStart, onEdit, onDupli
                 <StatChip text={Formatters.count(routine.totalSets, 'set')} />
                 {routine.totalVolume > 0 ? <StatChip text={`${Formatters.compactNumber(routine.totalVolume)} vol`} /> : null}
                 {choices > 0 ? <StatChip text={choices === 1 ? '1 choice' : `${choices} choices`} emphasized /> : null}
+                {blockChips(routine).map((text) => <StatChip key={text} text={text} emphasized />)}
             </ChipRow>
             {routine.slots.length > 0
                 ? <Text variant="bodySmall" numberOfLines={3} style={[styles.preview, { color: theme.colors.onSurfaceVariant }]}>{slotPreview(routine)}</Text>

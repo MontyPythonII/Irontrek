@@ -1,6 +1,7 @@
 import { Inflate, deflate } from 'pako';
 import { Exercise, ExerciseSet, RepRange } from '../../domain/model/Exercise';
 import { LocalDate } from '../../domain/model/LocalDate';
+import { MuscleGroup } from '../../domain/model/MuscleGroup';
 import { MAX_SLOT_OPTIONS, Routine, RoutineSlot } from '../../domain/model/Routine';
 import { DAYS_PER_WEEK, Schedule } from '../../domain/model/Schedule';
 import { ProgressEntry, ScheduleHistory, WorkoutCompletion, WorkoutTimes } from '../../domain/model/Tracking';
@@ -64,7 +65,9 @@ export type JsonExercise = {
     distanceUnit : string;
     restSeconds : number;
     repRange? : { min : number; max : number };
-    sets : { value : number; weight : number; note : string }[];
+    bodyweight? : boolean;
+    muscles? : string[];
+    sets : { value : number; weight : number; note : string; warmup? : boolean }[];
     uid? : string;
 };
 
@@ -188,17 +191,26 @@ export function exerciseToJson(exercise : Exercise) : JsonExercise
         name: exercise.name,
         description: exercise.description,
         metric: exercise.metric.storageKey,
-        uniformSets: exercise.uniformSets,
+        // "Same values for all sets" describes the working sets here, but a reader that does not know warm-ups would take it to cover them too and flatten the exercise to its first warm-up when it is next edited there.
+        uniformSets: exercise.uniformSets && exercise.warmupCount === 0,
         barExercise: exercise.barExercise,
         weightUnit: exercise.weightUnit.storageKey,
         distanceUnit: exercise.distanceUnit.storageKey,
         restSeconds: exercise.restSeconds,
-        sets: exercise.sets.map((set) => ({ value: set.value, weight: set.weight, note: set.note }))
+        sets: exercise.sets.map((set) => (set.warmup ? { value: set.value, weight: set.weight, note: set.note, warmup: true } : { value: set.value, weight: set.weight, note: set.note }))
     };
     // Written only when set so codes stay as small as possible for QR, and readers that predate the field are unaffected.
     if (exercise.repRange != null)
     {
         json.repRange = { min: exercise.repRange.min, max: exercise.repRange.max };
+    }
+    if (exercise.bodyweight)
+    {
+        json.bodyweight = true;
+    }
+    if (exercise.muscleGroups.length > 0)
+    {
+        json.muscles = exercise.muscleGroups.map((group) => group.storageKey);
     }
     if (exercise.syncId.length > 0)
     {
@@ -207,12 +219,18 @@ export function exerciseToJson(exercise : Exercise) : JsonExercise
     return json;
 }
 
+// A slot's superset group is written only when it has one, so a routine without supersets encodes exactly as it did before they existed.
+export function slotGroupToJson(slot : RoutineSlot) : { group? : number }
+{
+    return slot.group !== 0 ? { group: slot.group } : {};
+}
+
 export function routineToJson(routine : Routine) : object
 {
     const json : Record<string, unknown> = {
         name: routine.name,
         description: routine.description,
-        slots: routine.slots.map((slot) => ({ preferred: slot.safePreferredIndex, options: slot.options.map(exerciseToJson) }))
+        slots: routine.slots.map((slot) => ({ preferred: slot.safePreferredIndex, options: slot.options.map(exerciseToJson), ...slotGroupToJson(slot) }))
     };
     withUid(json, routine.syncId);
     return json;
@@ -238,6 +256,10 @@ export function progressBodyToJson(entry : ProgressEntry, withTimes : boolean = 
         sets: entry.sets.map((set) =>
         {
             const setJson : Record<string, unknown> = { value: set.value, weight: set.weight, skipped: set.skipped };
+            if (set.warmup)
+            {
+                setJson.warmup = true;
+            }
             if (withTimes && set.completedAt != null)
             {
                 setJson.completedAt = set.completedAt;
@@ -284,7 +306,7 @@ export function progressBodyFromJson(json : JsonObject, exerciseId : number, rou
         return null;
     }
     const sets = (json.optJSONArray('sets') ?? EMPTY_ARRAY).objects()
-        .map((set) => new ExerciseSet(set.optDouble('value', 0), set.optDouble('weight', 0), '', set.optBoolean('skipped', false), optionalTime(set, 'completedAt')));
+        .map((set) => new ExerciseSet(set.optDouble('value', 0), set.optDouble('weight', 0), '', set.optBoolean('skipped', false), optionalTime(set, 'completedAt'), set.optBoolean('warmup', false)));
     return new ProgressEntry({
         exerciseId,
         routineId,
@@ -383,22 +405,44 @@ export function exerciseFromJson(json : JsonObject) : Exercise
     for (let index = 0; index < array.length(); index++)
     {
         const item = array.getJSONObject(index);
-        sets.push(new ExerciseSet(item.optDouble('value', 0), item.optDouble('weight', 0), item.optString('note', '')));
+        sets.push(new ExerciseSet(item.optDouble('value', 0), item.optDouble('weight', 0), item.optString('note', ''), false, null, item.optBoolean('warmup', false)));
     }
     const range = json.optJSONObject('repRange');
+    const barExercise = json.optBoolean('barExercise', false);
     return new Exercise({
         syncId: json.optString('uid', ''),
         name: ifBlank(json.optString('name', 'Exercise'), 'Exercise'),
         description: json.optString('description', ''),
         metric: ExerciseMetric.fromKey(json.optString('metric')),
-        uniformSets: json.optBoolean('uniformSets', true),
-        barExercise: json.optBoolean('barExercise', false),
+        // An exercise with warm-ups is always written as not uniform (see exerciseToJson), so whether its working sets share their values is read off the sets themselves.
+        uniformSets: sets.some((set) => set.warmup) ? sameWorkingValues(sets) : json.optBoolean('uniformSets', true),
+        barExercise,
+        // A barbell lift is loaded by the bar, so the two cannot both be true; the barbell flag is the older one and wins.
+        bodyweight: json.optBoolean('bodyweight', false) && !barExercise,
         weightUnit: WeightUnit.fromKey(json.optString('weightUnit')),
         distanceUnit: DistanceUnit.fromKey(json.optString('distanceUnit')),
         restSeconds: json.optInt('restSeconds', 0),
         repRange: range == null ? null : RepRange.of(range.optInt('min', 0), range.optInt('max', 0)),
+        muscleGroups: MuscleGroup.fromKeys(stringsOf(json.optJSONArray('muscles'))),
         sets
     });
+}
+
+function sameWorkingValues(sets : readonly ExerciseSet[]) : boolean
+{
+    const working = sets.filter((set) => !set.warmup);
+    return working.every((set) => set.value === working[0].value && set.weight === working[0].weight && set.note === working[0].note);
+}
+
+function stringsOf(array : JsonArray | null) : string[]
+{
+    return array == null ? [] : Array.from({ length: array.length() }, (_, index) => array.optString(index, ''));
+}
+
+// Anything but a positive whole number means the slot stands alone, which is also what a code from before supersets says by leaving it out.
+export function slotGroupFromJson(json : JsonObject) : number
+{
+    return Math.max(json.optInt('group', 0), 0);
 }
 
 export function routineFromJson(json : JsonObject) : Routine
@@ -416,7 +460,7 @@ export function routineFromJson(json : JsonObject) : Routine
         }
         if (options.length > 0)
         {
-            slots.push(new RoutineSlot(options, clamp(slotJson.optInt('preferred', 0), 0, options.length - 1)));
+            slots.push(new RoutineSlot(options, clamp(slotJson.optInt('preferred', 0), 0, options.length - 1), slotGroupFromJson(slotJson)));
         }
     }
     return new Routine({ syncId: json.optString('uid', ''), name: ifBlank(json.optString('name', 'Routine'), 'Routine'), description: json.optString('description', ''), slots });

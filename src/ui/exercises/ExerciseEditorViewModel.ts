@@ -5,11 +5,14 @@ import { minutesField, secondsField, secondsFromFields } from '../../domain/logi
 import * as Formatters from '../../domain/logic/Formatters';
 import { parseDoubleOrNull, parseIntOrNull, roundToInt } from '../../domain/logic/NumberFormat';
 import * as UnitConversion from '../../domain/logic/UnitConversion';
+import * as Warmups from '../../domain/logic/Warmups';
 import { Exercise, ExerciseSet, RepRange } from '../../domain/model/Exercise';
+import { MuscleGroup } from '../../domain/model/MuscleGroup';
 import { DistanceUnit, ExerciseMetric, WeightUnit } from '../../domain/model/Units';
 import { Disposable } from '../common/AppContext';
 
 export const MAX_SETS = 30;
+export const MAX_WARMUPS = 8;
 
 // Three digits covers any realistic set while keeping the range fields narrow.
 const MAX_REP_DIGITS = 3;
@@ -37,7 +40,7 @@ function sameDraft(a : SetDraft, b : SetDraft) : boolean
 
 /*
  * ExerciseEditorState
- * Complete form state for creating or editing an exercise, including validation feedback. perSet can hold more rows than shownSets: rows hidden by a smaller set count are kept so they return when the count grows again.
+ * Complete form state for creating or editing an exercise, including validation feedback. The set count, the uniform row and perSet describe the working sets; warm-ups are a list of their own that is saved in front of them. perSet can hold more rows than shownSets: rows hidden by a smaller set count are kept so they return when the count grows again.
  */
 export interface ExerciseEditorState
 {
@@ -52,10 +55,13 @@ export interface ExerciseEditorState
     distanceUnit : DistanceUnit;
     uniformSets : boolean;
     barExercise : boolean;
+    bodyweight : boolean;
+    muscleGroups : readonly MuscleGroup[];
     setCount : string;
     uniform : SetDraft;
     perSet : SetDraft[];
     shownSets : number;
+    warmups : SetDraft[];
     restSeconds : number;
     repRangeMin : string;
     repRangeMax : string;
@@ -80,10 +86,13 @@ export function initialEditorState() : ExerciseEditorState
         distanceUnit: DistanceUnit.METERS,
         uniformSets: true,
         barExercise: false,
+        bodyweight: false,
+        muscleGroups: [],
         setCount: '3',
         uniform: EMPTY_DRAFT,
         perSet: [EMPTY_DRAFT, EMPTY_DRAFT, EMPTY_DRAFT],
         shownSets: 3,
+        warmups: [],
         restSeconds: 0,
         repRangeMin: '',
         repRangeMax: '',
@@ -170,7 +179,7 @@ function parseWeight(text : string) : number | null
     return parsed != null && parsed >= 0 ? parsed : null;
 }
 
-function parseSet(draft : SetDraft, metric : ExerciseMetric) : SetParse
+function parseSet(draft : SetDraft, metric : ExerciseMetric, warmup : boolean = false) : SetParse
 {
     const amount = parseAmount(draft, metric);
     if (amount == null)
@@ -182,7 +191,26 @@ function parseSet(draft : SetDraft, metric : ExerciseMetric) : SetParse
     {
         return { ok: false, field: 'weight' };
     }
-    return { ok: true, set: new ExerciseSet(amount, UnitConversion.snapWeightToHalf(weight), draft.note.trim()) };
+    return { ok: true, set: new ExerciseSet(amount, UnitConversion.snapWeightToHalf(weight), draft.note.trim(), false, null, warmup) };
+}
+
+// Outcome of reading a list of set rows: the sets, or the message naming the first row that could not be read.
+type SetsParse = { readonly ok : true; readonly sets : ExerciseSet[] } | { readonly ok : false; readonly message : string };
+
+function parseSets(drafts : readonly SetDraft[], metric : ExerciseMetric, warmup : boolean, label : (index : number) => string) : SetsParse
+{
+    const sets : ExerciseSet[] = [];
+    for (const [index, draft] of drafts.entries())
+    {
+        const parsed = parseSet(draft, metric, warmup);
+        if (!parsed.ok)
+        {
+            const what = parsed.field === 'weight' ? 'weight' : `${metric.displayName.toLowerCase()} value`;
+            return { ok: false, message: `Enter a valid ${what} for ${label(index)}.` };
+        }
+        sets.push(parsed.set);
+    }
+    return { ok: true, sets };
 }
 
 // Rows the per-set list starts with when "Same values for all sets" is switched off. An edited uniform row replaces every set, so what was just typed carries over. One that still equals set 1 was not edited, so rows that already differ are left alone and flipping the switch on and off by accident loses nothing.
@@ -296,10 +324,11 @@ export class ExerciseEditorViewModel implements Disposable
         this.update(() => this.fromExercise(exercise));
     }
 
-    // The stored "same values" flag is only trusted while the sets really are the same. Post-workout defaults can make them differ, and opening such an exercise as uniform would show set 1 alone and flatten the rest on save.
+    // The stored "same values" flag is only trusted while the working sets really are the same. Post-workout defaults can make them differ, and opening such an exercise as uniform would show set 1 alone and flatten the rest on save.
     private fromExercise(exercise : Exercise) : ExerciseEditorState
     {
-        const drafts = exercise.sets.map((set) => toDraft(set, exercise.metric, exercise.weightUnit));
+        const draftOf = (set : ExerciseSet) : SetDraft => toDraft(set, exercise.metric, exercise.weightUnit);
+        const drafts = exercise.workingSets.map(draftOf);
         const perSet = drafts.length === 0 ? [EMPTY_DRAFT] : drafts;
         const first = perSet[0] ?? EMPTY_DRAFT;
         return {
@@ -313,10 +342,13 @@ export class ExerciseEditorViewModel implements Disposable
             distanceUnit: exercise.distanceUnit,
             uniformSets: exercise.uniformSets && perSet.every((draft) => sameDraft(draft, first)),
             barExercise: exercise.barExercise,
+            bodyweight: exercise.bodyweight && !exercise.barExercise,
+            muscleGroups: exercise.muscleGroups,
             setCount: String(perSet.length),
             uniform: first,
             perSet,
             shownSets: perSet.length,
+            warmups: exercise.sets.filter((set) => set.warmup).map(draftOf),
             restSeconds: exercise.restSeconds,
             repRangeMin: exercise.repRange != null ? String(exercise.repRange.min) : '',
             repRangeMax: exercise.repRange != null ? String(exercise.repRange.max) : ''
@@ -370,14 +402,85 @@ export class ExerciseEditorViewModel implements Disposable
         });
     }
 
+    // A lift is loaded by a bar or done against the body, never both, so switching one on switches the other off.
     setBarExercise(enabled : boolean) : void
+    {
+        this.update((state) =>
+        {
+            const withPerSide = (draft : SetDraft) : SetDraft => ({ ...draft, perSide: perSideText(parseDoubleOrNull(draft.weight) ?? 0, state.weightUnit) });
+            return {
+                ...state,
+                barExercise: enabled,
+                bodyweight: enabled ? false : state.bodyweight,
+                uniform: withPerSide(state.uniform),
+                perSet: state.perSet.map(withPerSide),
+                warmups: state.warmups.map(withPerSide)
+            };
+        });
+    }
+
+    setBodyweight(enabled : boolean) : void
+    {
+        this.update((state) => ({ ...state, bodyweight: enabled, barExercise: enabled ? false : state.barExercise }));
+    }
+
+    toggleMuscleGroup(group : MuscleGroup) : void
     {
         this.update((state) => ({
             ...state,
-            barExercise: enabled,
-            uniform: { ...state.uniform, perSide: perSideText(parseDoubleOrNull(state.uniform.weight) ?? 0, state.weightUnit) },
-            perSet: state.perSet.map((draft) => ({ ...draft, perSide: perSideText(parseDoubleOrNull(draft.weight) ?? 0, state.weightUnit) }))
+            muscleGroups: MuscleGroup.ordered(state.muscleGroups.includes(group) ? state.muscleGroups.filter((other) => other !== group) : [...state.muscleGroups, group])
         }));
+    }
+
+    // --- Warm-up sets ---
+
+    // A new warm-up starts as a copy of the one before it, since the next step up is usually a small change to that.
+    addWarmup() : void
+    {
+        this.update((state) => state.warmups.length >= MAX_WARMUPS
+            ? state
+            : { ...state, warmups: [...state.warmups, state.warmups[state.warmups.length - 1] ?? EMPTY_DRAFT], errorMessage: null });
+    }
+
+    removeWarmup(index : number) : void
+    {
+        this.update((state) => ({ ...state, warmups: state.warmups.filter((_, position) => position !== index), errorMessage: null }));
+    }
+
+    updateWarmup(index : number, transform : (draft : SetDraft) => SetDraft) : void
+    {
+        this.update((state) =>
+        {
+            const previous = state.warmups[index];
+            if (previous == null)
+            {
+                return state;
+            }
+            const warmups = [...state.warmups];
+            warmups[index] = syncBarPair(transform(previous), previous, state.weightUnit);
+            return { ...state, warmups, errorMessage: null };
+        });
+    }
+
+    // Replaces the warm-ups with ones worked out from the first working set. It needs that set's reps and weight, and says so when they are missing.
+    suggestWarmups() : void
+    {
+        this.update((state) =>
+        {
+            const first = (state.uniformSets ? state.uniform : state.perSet[0]) ?? EMPTY_DRAFT;
+            const reps = state.metric === ExerciseMetric.REPS ? parseAmount(first, state.metric) : null;
+            const weight = parseWeight(first.weight);
+            if (reps == null || weight == null || weight <= 0)
+            {
+                return { ...state, errorMessage: 'Enter the reps and weight of your first working set, then suggest the warm-ups.' };
+            }
+            const suggested = Warmups.generate(reps, weight, state.weightUnit, state.barExercise);
+            if (suggested.length === 0)
+            {
+                return { ...state, errorMessage: 'That weight is too light to need warm-up sets.' };
+            }
+            return { ...state, warmups: suggested.map((set) => toDraft(set, state.metric, state.weightUnit)), errorMessage: null };
+        });
     }
 
     // Typing a count only ever adds rows. Retyping "12" as "13" passes through "1", and cutting the list there would leave thirteen copies of set 1; rows hidden by a smaller count come back once the count covers them again.
@@ -416,7 +519,7 @@ export class ExerciseEditorViewModel implements Disposable
                 const converted = UnitConversion.convertWeight(weight, state.weightUnit, unit);
                 return { ...draft, weight: Formatters.number(converted), perSide: perSideText(converted, unit) };
             };
-            return { ...state, weightUnit: unit, uniform: convert(state.uniform), perSet: state.perSet.map(convert) };
+            return { ...state, weightUnit: unit, uniform: convert(state.uniform), perSet: state.perSet.map(convert), warmups: state.warmups.map(convert) };
         });
     }
 
@@ -437,7 +540,7 @@ export class ExerciseEditorViewModel implements Disposable
                 const value = parseDoubleOrNull(draft.value);
                 return value == null ? draft : { ...draft, value: Formatters.number(UnitConversion.convertDistance(value, state.distanceUnit, unit)) };
             };
-            return { ...state, distanceUnit: unit, uniform: convert(state.uniform), perSet: state.perSet.map(convert) };
+            return { ...state, distanceUnit: unit, uniform: convert(state.uniform), perSet: state.perSet.map(convert), warmups: state.warmups.map(convert) };
         });
     }
 
@@ -482,19 +585,20 @@ export class ExerciseEditorViewModel implements Disposable
             return;
         }
         const drafts = Array.from({ length: count }, (_, index) => (state.uniformSets ? state.uniform : state.perSet[index]) ?? EMPTY_DRAFT);
-        const sets : ExerciseSet[] = [];
-        for (const [index, draft] of drafts.entries())
+        const working = parseSets(drafts, state.metric, false, (index) => (state.uniformSets ? 'each set' : `set ${index + 1}`));
+        if (!working.ok)
         {
-            const parsed = parseSet(draft, state.metric);
-            if (!parsed.ok)
-            {
-                const what = parsed.field === 'weight' ? 'weight' : `${state.metric.displayName.toLowerCase()} value`;
-                const label = state.uniformSets ? 'each set' : `set ${index + 1}`;
-                this.update((current) => ({ ...current, errorMessage: `Enter a valid ${what} for ${label}.` }));
-                return;
-            }
-            sets.push(parsed.set);
+            this.reject(working.message);
+            return;
         }
+        const warmups = parseSets(state.warmups, state.metric, true, (index) => `warm-up ${index + 1}`);
+        if (!warmups.ok)
+        {
+            this.reject(warmups.message);
+            return;
+        }
+        // Warm-ups are done first, so they are stored first.
+        const sets = [...warmups.sets, ...working.sets];
         const repRange = this.resolveRepRange(state);
         if (!repRange.ok)
         {
@@ -509,14 +613,21 @@ export class ExerciseEditorViewModel implements Disposable
             metric: state.metric,
             uniformSets: state.uniformSets,
             barExercise: state.barExercise,
+            bodyweight: state.bodyweight && !state.barExercise,
             weightUnit: state.weightUnit,
             distanceUnit: state.distanceUnit,
             restSeconds: state.restSeconds,
             repRange: repRange.range,
+            muscleGroups: state.muscleGroups,
             sets
         });
         this.update((current) => ({ ...current, saving: true }));
         void this.persist(exercise);
+    }
+
+    private reject(message : string) : void
+    {
+        this.update((current) => ({ ...current, errorMessage: message }));
     }
 
     // The range fields are hidden for time and distance work, so whatever they still hold from before a metric switch is discarded rather than validated or stored.

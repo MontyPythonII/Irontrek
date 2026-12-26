@@ -1,17 +1,36 @@
 import { Observable, Unsubscribe, ValueSubject } from '../../data/Observable';
 import { WorkoutRepository } from '../../data/repository/WorkoutRepository';
+import * as Supersets from '../../domain/logic/Supersets';
 import { Exercise } from '../../domain/model/Exercise';
 import { MAX_SLOT_OPTIONS, Routine, RoutineSlot } from '../../domain/model/Routine';
 import { Disposable } from '../common/AppContext';
 
 /*
  * SlotDraft
- * Editable slot: its exercise options and which one is the default.
+ * Editable slot: its exercise options, which one is the default, and the superset group it belongs to (0 when it stands alone, see Supersets).
  */
 export interface SlotDraft
 {
     options : readonly Exercise[];
     preferredIndex : number;
+    group : number;
+}
+
+// The slots' group numbers in order, which is the form the superset rules work on.
+export function slotGroups(slots : readonly SlotDraft[]) : number[]
+{
+    return slots.map((slot) => slot.group);
+}
+
+function withGroups(slots : readonly SlotDraft[], groups : readonly number[]) : SlotDraft[]
+{
+    return slots.map((slot, index) => ({ ...slot, group: groups[index] ?? 0 }));
+}
+
+// Renumbers the groups after slots were added or taken out, so a superset that lost a member down to one slot stops being one.
+function tidyGroups(slots : readonly SlotDraft[]) : SlotDraft[]
+{
+    return withGroups(slots, Supersets.normaliseGroups(slotGroups(slots)));
 }
 
 /*
@@ -83,7 +102,7 @@ function withoutOption(slot : SlotDraft, optionIndex : number) : SlotDraft | nul
     {
         preferred = slot.preferredIndex - 1;
     }
-    return { options, preferredIndex: clamp(preferred, 0, options.length - 1) };
+    return { ...slot, options, preferredIndex: clamp(preferred, 0, options.length - 1) };
 }
 
 // The ids an alternative picker opened for one slot must refuse (already a choice there) and the ids it moves (used by another slot of the routine).
@@ -96,7 +115,7 @@ export function alternativeTargets(state : RoutineEditorState, slotIndex : numbe
 
 /*
  * RoutineEditorViewModel
- * Builds a routine as an ordered list of slots. Each slot holds one or more exercise options (alternatives to choose between on the day); the user marks which is the default and can reorder whole slots. An exercise appears at most once in a routine.
+ * Builds a routine as an ordered list of slots. Each slot holds one or more exercise options (alternatives to choose between on the day); the user marks which is the default and can reorder whole slots. Neighbouring slots can be linked into a superset or circuit, and the links follow the slots through reordering and removal. An exercise appears at most once in a routine.
  */
 export class RoutineEditorViewModel implements Disposable
 {
@@ -167,7 +186,7 @@ export class RoutineEditorViewModel implements Disposable
             isEdit: true,
             name: routine.name,
             description: routine.description,
-            slots: routine.slots.map((slot) => ({ options: slot.options, preferredIndex: slot.safePreferredIndex }))
+            slots: routine.slots.map((slot) => ({ options: slot.options, preferredIndex: slot.safePreferredIndex, group: slot.group }))
         }));
     }
 
@@ -191,7 +210,7 @@ export class RoutineEditorViewModel implements Disposable
             const additions = exerciseIds
                 .map((id) => byId.get(id))
                 .filter((exercise) : exercise is Exercise => exercise != null && !used.has(exercise.id))
-                .map((exercise) : SlotDraft => ({ options: [exercise], preferredIndex: 0 }));
+                .map((exercise) : SlotDraft => ({ options: [exercise], preferredIndex: 0, group: 0 }));
             return { ...state, slots: [...state.slots, ...additions], errorMessage: null };
         });
     }
@@ -212,7 +231,7 @@ export class RoutineEditorViewModel implements Disposable
                     ? { ...candidate, options: [...candidate.options, exercise] }
                     : withoutOption(candidate, candidate.options.findIndex((option) => option.id === exerciseId)))
                 .filter((candidate) : candidate is SlotDraft => candidate != null);
-            return { ...state, slots };
+            return { ...state, slots: tidyGroups(slots) };
         });
     }
 
@@ -236,7 +255,7 @@ export class RoutineEditorViewModel implements Disposable
             {
                 slots[slotIndex] = reduced;
             }
-            return { ...state, slots };
+            return { ...state, slots: tidyGroups(slots) };
         });
     }
 
@@ -257,9 +276,10 @@ export class RoutineEditorViewModel implements Disposable
 
     removeSlot(slotIndex : number) : void
     {
-        this.update((state) => slotIndex < 0 || slotIndex >= state.slots.length ? state : { ...state, slots: state.slots.filter((_, index) => index !== slotIndex) });
+        this.update((state) => slotIndex < 0 || slotIndex >= state.slots.length ? state : { ...state, slots: tidyGroups(state.slots.filter((_, index) => index !== slotIndex)) });
     }
 
+    // A slot moved into the middle of a superset joins it, and one moved away from its own leaves it (see Supersets.moveGroup).
     moveSlot(from : number, to : number) : void
     {
         this.update((state) =>
@@ -275,8 +295,19 @@ export class RoutineEditorViewModel implements Disposable
             {
                 slots.splice(to, 0, item);
             }
-            return { ...state, slots };
+            return { ...state, slots: withGroups(slots, Supersets.moveGroup(slotGroups(state.slots), from, to)) };
         });
+    }
+
+    // Links a slot with the one below it, so the two (and whatever each was already linked with) are done as one superset or circuit.
+    linkWithNext(slotIndex : number) : void
+    {
+        this.update((state) => ({ ...state, slots: withGroups(state.slots, Supersets.linkWithNext(slotGroups(state.slots), slotIndex)) }));
+    }
+
+    unlinkFromNext(slotIndex : number) : void
+    {
+        this.update((state) => ({ ...state, slots: withGroups(state.slots, Supersets.unlinkFromNext(slotGroups(state.slots), slotIndex)) }));
     }
 
     // Saves once. The screen closes after a save, but its button stays pressable until the transition ends, and a second save of a new routine would insert it again.
@@ -302,7 +333,7 @@ export class RoutineEditorViewModel implements Disposable
             id: this.routineId,
             name,
             description: state.description.trim(),
-            slots: state.slots.map((slot) => new RoutineSlot(slot.options, slot.preferredIndex))
+            slots: state.slots.map((slot) => new RoutineSlot(slot.options, slot.preferredIndex, slot.group))
         });
         this.update((current) => ({ ...current, saving: true }));
         void this.persist(routine);

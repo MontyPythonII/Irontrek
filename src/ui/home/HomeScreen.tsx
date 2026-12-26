@@ -2,6 +2,7 @@ import React from 'react';
 import { ScrollView, StyleSheet, View } from 'react-native';
 import { Appbar, Button, Icon, Text } from 'react-native-paper';
 import * as Formatters from '../../domain/logic/Formatters';
+import * as Supersets from '../../domain/logic/Supersets';
 import { LocalDate } from '../../domain/model/LocalDate';
 import { Routine, RoutineSlot } from '../../domain/model/Routine';
 import { DayIndex } from '../../domain/model/Schedule';
@@ -224,7 +225,7 @@ function TodayRoutineCard({ entry, today, showDateLabel, showDescriptions, onSta
                     : null}
             </View>
             <View style={styles.heroTiles}>
-                {routine.slots.map((slot, index) => <HeroExerciseTile key={index} index={index + 1} slot={slot} />)}
+                {routine.slots.map((slot, index) => <HeroExerciseTile key={index} index={index + 1} slot={slot} blockLabel={heroBlockLabel(routine, index)} />)}
             </View>
         </HeroSurface>
     );
@@ -250,14 +251,20 @@ function StatusLine({ status } : { status : CompletionStatus }) : React.JSX.Elem
     );
 }
 
-function HeroExerciseTile({ index, slot } : { index : number; slot : RoutineSlot }) : React.JSX.Element
+// "Superset" or "Circuit" for a slot that is done back to back with its neighbours, so the plan for the day shows which exercises go together.
+export function heroBlockLabel(routine : Routine, slotIndex : number) : string | null
+{
+    const size = routine.blockOf(slotIndex).length;
+    return size < 2 ? null : Supersets.blockLabel(size);
+}
+
+function HeroExerciseTile({ index, slot, blockLabel } : { index : number; slot : RoutineSlot; blockLabel : string | null }) : React.JSX.Element
 {
     const theme = useAppTheme();
     const onHero = theme.onHero;
     const exercise = slot.primary;
-    const summary = slot.hasAlternatives
-        ? `${Formatters.setsSummary(exercise)} · or ${slot.alternatives.map((option) => option.name).join(', ')}`
-        : Formatters.setsSummary(exercise);
+    const sets = blockLabel == null ? Formatters.setsSummary(exercise) : `${blockLabel} · ${Formatters.setsSummary(exercise)}`;
+    const summary = slot.hasAlternatives ? `${sets} · or ${slot.alternatives.map((option) => option.name).join(', ')}` : sets;
     return (
         <View style={[styles.row, styles.heroTile, { backgroundColor: withAlpha(onHero, 0.12), borderRadius: theme.shapes.small }]}>
             <View style={[styles.heroTileIndex, { backgroundColor: withAlpha(onHero, 0.18), borderRadius: theme.shapes.extraSmall }]}>

@@ -1,5 +1,6 @@
 import { Exercise, ExerciseSet, RepRange } from '../../domain/model/Exercise';
 import { LocalDate } from '../../domain/model/LocalDate';
+import { MuscleGroup } from '../../domain/model/MuscleGroup';
 import { Routine, RoutineSlot } from '../../domain/model/Routine';
 import { DAYS_PER_WEEK, Schedule } from '../../domain/model/Schedule';
 import { ProgressEntry, WorkoutCompletion } from '../../domain/model/Tracking';
@@ -25,6 +26,8 @@ export interface ExerciseRow
     repRangeMin : number | null;
     repRangeMax : number | null;
     syncId : string | null;
+    bodyweight : number;
+    muscleGroups : string;
 }
 
 export interface ExerciseSetRow
@@ -35,6 +38,7 @@ export interface ExerciseSetRow
     value : number;
     weight : number;
     note : string;
+    warmup : number;
 }
 
 export interface RoutineRow
@@ -54,6 +58,7 @@ export interface RoutineExerciseRow
     slotOrder : number;
     altOrder : number;
     preferred : number;
+    supersetGroup : number;
 }
 
 export interface ScheduleRow
@@ -124,6 +129,7 @@ export interface ProgressSetRow
     weight : number;
     skipped : number;
     completedAt : number | null;
+    warmup : number;
 }
 
 export function groupBy<T, K>(items : readonly T[], key : (item : T) => K) : Map<K, T[]>
@@ -160,15 +166,17 @@ export function exerciseToDomain(row : ExerciseRow, sets : readonly ExerciseSetR
         metric: ExerciseMetric.fromKey(row.metric),
         uniformSets: fromSqlBoolean(row.uniformSets),
         barExercise: fromSqlBoolean(row.barExercise),
+        bodyweight: fromSqlBoolean(row.bodyweight),
         weightUnit: WeightUnit.fromKey(row.weightUnit),
         distanceUnit: DistanceUnit.fromKey(row.distanceUnit),
         restSeconds: row.restSeconds,
         repRange: RepRange.of(row.repRangeMin, row.repRangeMax),
-        sets: sortedBy(sets, (set) => set.setNumber).map((set) => new ExerciseSet(set.value, set.weight, set.note))
+        muscleGroups: MuscleGroup.parseList(row.muscleGroups),
+        sets: sortedBy(sets, (set) => set.setNumber).map((set) => new ExerciseSet(set.value, set.weight, set.note, false, null, fromSqlBoolean(set.warmup)))
     });
 }
 
-// Groups slot rows by slot order, orders options by alternative order, and drops options whose exercise no longer exists.
+// Groups slot rows by slot order, orders options by alternative order, and drops options whose exercise no longer exists. Every row of a slot carries the slot's superset group, so the first surviving row is as good as any.
 export function routineToDomain(row : RoutineRow, entries : readonly RoutineExerciseRow[], exercisesById : ReadonlyMap<number, Exercise>) : Routine
 {
     const bySlot = groupBy(entries, (entry) => entry.slotOrder);
@@ -182,7 +190,7 @@ export function routineToDomain(row : RoutineRow, entries : readonly RoutineExer
             continue;
         }
         const preferred = Math.max(ordered.findIndex((entry) => fromSqlBoolean(entry.preferred)), 0);
-        slots.push(new RoutineSlot(ordered.map((entry) => exercisesById.get(entry.exerciseId) as Exercise), preferred));
+        slots.push(new RoutineSlot(ordered.map((entry) => exercisesById.get(entry.exerciseId) as Exercise), preferred, ordered[0].supersetGroup ?? 0));
     }
     return new Routine({ id: row.id, syncId: row.syncId ?? '', name: row.name, description: row.description, slots });
 }
@@ -237,7 +245,7 @@ export function progressToDomain(row : ProgressRow, sets : readonly ProgressSetR
         metric: ExerciseMetric.fromKey(row.metric),
         weightUnit: WeightUnit.fromKey(row.weightUnit),
         distanceUnit: DistanceUnit.fromKey(row.distanceUnit),
-        sets: sortedBy(sets, (set) => set.setNumber).map((set) => new ExerciseSet(set.value, set.weight, '', fromSqlBoolean(set.skipped), set.completedAt ?? null)),
+        sets: sortedBy(sets, (set) => set.setNumber).map((set) => new ExerciseSet(set.value, set.weight, '', fromSqlBoolean(set.skipped), set.completedAt ?? null, fromSqlBoolean(set.warmup))),
         startedAt: row.startedAt ?? null,
         durationSeconds: row.durationSeconds ?? null
     });

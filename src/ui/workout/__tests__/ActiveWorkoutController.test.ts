@@ -1051,6 +1051,269 @@ describe('ActiveWorkoutController audit fixes', () =>
     });
 });
 
+describe('ActiveWorkoutController supersets', () =>
+{
+    // Curl (rest 60 s) and Raise (rest 90 s) as a superset, followed by a Lunge on its own.
+    async function supersetRoutine(curlSets : number = 2, raiseSets : number = 2) : Promise<Routine>
+    {
+        const curl = await persistExercise(Exercise.uniform({ name: 'Curl', sets: curlSets, value: 12, weight: 60, restSeconds: 60 }));
+        const raise = await persistExercise(Exercise.uniform({ name: 'Raise', sets: raiseSets, value: 15, weight: 90, restSeconds: 90 }));
+        const lunge = await persistExercise(Exercise.uniform({ name: 'Lunge', sets: 2, value: 10, weight: 30, restSeconds: 45 }));
+        return persistRoutine('Legs', [new RoutineSlot([curl], 0, 1), new RoutineSlot([raise], 0, 1), RoutineSlot.single(lunge)]);
+    }
+
+    function statuses(controller : ActiveWorkoutController) : string[]
+    {
+        return controller.current.slots.map((slot) => slot.active.status);
+    }
+
+    it('knows which exercises are trained together', async () =>
+    {
+        const controller = await open((await supersetRoutine()).id);
+        expect(controller.current.blockOf(0)).toEqual([0, 1]);
+        expect(controller.current.blockOf(1)).toEqual([0, 1]);
+        expect(controller.current.blockOf(2)).toEqual([2]);
+    });
+
+    it('starts every exercise of the superset together', async () =>
+    {
+        const controller = await open((await supersetRoutine()).id);
+        await advance(5000);
+        controller.beginExercise(1);
+        expect(statuses(controller)).toEqual(['ACTIVE', 'ACTIVE', 'PENDING']);
+        expect(controller.current.slots.map((slot) => slot.active.startedAt)).toEqual([START + 5000, START + 5000, null]);
+        expect(controller.current.slots.map((slot) => slot.active.clock.running)).toEqual([true, true, false]);
+    });
+
+    it('goes straight to the partner after a set and rests once the round is done', async () =>
+    {
+        const controller = await open((await supersetRoutine()).id);
+        controller.beginExercise(0);
+        controller.completeSet(0, 0);
+        expect(controller.current.rest).toBeNull();
+        expect(timerHost.wakeAt).toBeNull();
+        await advance(20_000);
+        controller.completeSet(1, 0);
+        // The round rests for the longer of the two exercises' rests.
+        expect(controller.current.rest).toEqual({ slotIndex: 1, targetSeconds: 90, endTimeMillis: START + 110_000, remainingSeconds: 90 });
+        expect(notifier.last).toEqual({ title: 'Rest', body: 'Legs', endTimeMillis: START + 110_000, showSkip: true });
+    });
+
+    it('rests whichever order the round was done in', async () =>
+    {
+        const controller = await open((await supersetRoutine()).id);
+        controller.beginExercise(0);
+        controller.completeSet(1, 0);
+        expect(controller.current.rest).toBeNull();
+        controller.completeSet(0, 0);
+        expect(controller.current.rest).toMatchObject({ slotIndex: 0, targetSeconds: 90 });
+    });
+
+    it('does not rest after the last round', async () =>
+    {
+        const controller = await open((await supersetRoutine()).id);
+        controller.beginExercise(0);
+        controller.completeSet(0, 0);
+        controller.completeSet(1, 0);
+        expect(controller.current.rest).not.toBeNull();
+        // Starting the next round ends the rest that was still counting.
+        controller.completeSet(0, 1);
+        expect(controller.current.rest).toBeNull();
+        controller.completeSet(1, 1);
+        expect(controller.current.rest).toBeNull();
+    });
+
+    it('counts a skipped set as that exercise\'s part of the round', async () =>
+    {
+        const controller = await open((await supersetRoutine()).id);
+        controller.beginExercise(0);
+        controller.skipSet(1, 0);
+        controller.completeSet(0, 0);
+        expect(controller.current.rest).toMatchObject({ slotIndex: 0, targetSeconds: 90 });
+    });
+
+    it('lets an exercise with fewer sets sit the later rounds out', async () =>
+    {
+        const controller = await open((await supersetRoutine(3, 1)).id);
+        controller.beginExercise(0);
+        controller.completeSet(0, 0);
+        controller.completeSet(1, 0);
+        expect(controller.current.rest?.targetSeconds).toBe(90);
+        // Only the curl has a second set, so the round is done with it and the rest is the curl's own.
+        controller.completeSet(0, 1);
+        expect(controller.current.rest).toMatchObject({ slotIndex: 0, targetSeconds: 60 });
+        controller.completeSet(0, 2);
+        expect(controller.current.rest).toBeNull();
+    });
+
+    it('rests after every set once the partner is finished or skipped', async () =>
+    {
+        const controller = await open((await supersetRoutine()).id);
+        controller.beginExercise(0);
+        controller.skipExercise(1);
+        controller.completeSet(0, 0);
+        expect(controller.current.rest).toMatchObject({ slotIndex: 0, targetSeconds: 60 });
+
+        const other = await open((await supersetRoutine()).id);
+        other.beginExercise(0);
+        other.completeSet(0, 0);
+        other.completeSet(0, 1);
+        await other.finalizeExercise(0);
+        other.completeSet(1, 0);
+        expect(other.current.rest).toMatchObject({ slotIndex: 1, targetSeconds: 90 });
+    });
+
+    it('keeps the rounds to the superset: the exercise after it rests on its own', async () =>
+    {
+        const controller = await open((await supersetRoutine()).id);
+        controller.beginExercise(2);
+        expect(statuses(controller)).toEqual(['PENDING', 'PENDING', 'ACTIVE']);
+        controller.completeSet(2, 0);
+        expect(controller.current.rest).toMatchObject({ slotIndex: 2, targetSeconds: 45 });
+    });
+
+    it('starts no round rest when the rest timer is off', async () =>
+    {
+        await env.settings.setAutoStartRestTimer(false);
+        const controller = await open((await supersetRoutine()).id);
+        controller.beginExercise(0);
+        controller.completeSet(0, 0);
+        controller.completeSet(1, 0);
+        expect(controller.current.rest).toBeNull();
+    });
+
+    it('finishes a timed set of a superset on its own countdown and rests when the round is done', async () =>
+    {
+        const plank = await persistExercise(Exercise.uniform({ name: 'Plank', sets: 2, value: 30, weight: 0, metric: ExerciseMetric.TIME, restSeconds: 40 }));
+        const raises = await persistExercise(Exercise.uniform({ name: 'Leg Raises', sets: 2, value: 12, weight: 0, restSeconds: 30 }));
+        const routine = await persistRoutine('Core', [new RoutineSlot([plank], 0, 1), new RoutineSlot([raises], 0, 1)]);
+        const controller = await open(routine.id);
+        controller.beginExercise(0);
+        controller.completeSet(1, 0);
+        controller.startCountdown(0, 0);
+        await advance(33_500);
+        expect(controller.current.slots[0].active.sets[0].completed).toBe(true);
+        expect(controller.current.rest).toMatchObject({ slotIndex: 0, targetSeconds: 40 });
+        // "Not done" puts the set back and takes the round's rest with it.
+        controller.rejectTimedSet();
+        expect(controller.current.slots[0].active.sets[0].completed).toBe(false);
+        expect(controller.current.rest).toBeNull();
+    });
+
+    it('logs each exercise of a superset as its own session', async () =>
+    {
+        const routine = await supersetRoutine();
+        const controller = await open(routine.id);
+        controller.beginExercise(0);
+        for (const [slot, set, seconds] of [[0, 0, 10], [1, 0, 20], [0, 1, 100], [1, 1, 20]])
+        {
+            await advance(seconds * 1000);
+            controller.completeSet(slot, set);
+        }
+        await controller.finalizeExercise(0);
+        await controller.finalizeExercise(1);
+        const logged = await env.repository.getAllProgress();
+        expect(logged.map((entry) => entry.sets.map((set) => ((set.completedAt ?? 0) - START) / 1000))).toEqual([[10, 130], [30, 150]]);
+        expect(logged.map((entry) => entry.exerciseId)).toEqual([routine.slots[0].primary.id, routine.slots[1].primary.id]);
+    });
+
+    it('resumes a superset in progress', async () =>
+    {
+        const routine = await supersetRoutine();
+        const first = await open(routine.id);
+        first.beginExercise(0);
+        first.completeSet(0, 0);
+        await first.whenIdle();
+        first.dispose();
+        await first.whenIdle();
+        const second = await open(routine.id);
+        expect(statuses(second)).toEqual(['ACTIVE', 'ACTIVE', 'PENDING']);
+        second.completeSet(1, 0);
+        expect(second.current.rest).toMatchObject({ slotIndex: 1, targetSeconds: 90 });
+    });
+});
+
+describe('ActiveWorkoutController warm-up sets', () =>
+{
+    const warm = (reps : number, weight : number) : ExerciseSet => new ExerciseSet(reps, weight, '', false, null, true);
+
+    async function squatRoutine() : Promise<Routine>
+    {
+        const squat = await persistExercise(new Exercise({ name: 'Squat', restSeconds: 60, sets: [warm(5, 95), new ExerciseSet(5, 185), new ExerciseSet(5, 185)] }));
+        return persistRoutine('Legs', [RoutineSlot.single(squat)]);
+    }
+
+    it('lists warm-ups in front of the working sets', async () =>
+    {
+        const controller = await open((await squatRoutine()).id);
+        const entry = controller.current.slots[0].active;
+        expect(entry.sets.map((set) => [set.warmup, set.defaultWeight])).toEqual([[true, 95], [false, 185], [false, 185]]);
+    });
+
+    it('logs a warm-up as one, rests after it, and keeps it a warm-up in the next defaults', async () =>
+    {
+        const routine = await squatRoutine();
+        const controller = await open(routine.id);
+        controller.beginExercise(0);
+        controller.setWeightText(0, 0, '100');
+        controller.completeSet(0, 0);
+        expect(controller.current.rest?.targetSeconds).toBe(60);
+        controller.setWeightText(0, 1, '190');
+        controller.completeSet(0, 1);
+        controller.completeSet(0, 2);
+        await controller.finalizeExercise(0);
+        const [logged] = await env.repository.getAllProgress();
+        expect(logged.sets.map((set) => [set.value, set.weight, set.warmup])).toEqual([[5, 100, true], [5, 190, false], [5, 185, false]]);
+        expect(logged.workingSets).toHaveLength(2);
+        const stored = (await env.repository.getExercise(routine.slots[0].primary.id)) as Exercise;
+        expect(stored.sets.map((set) => [set.value, set.weight, set.warmup])).toEqual([[5, 100, true], [5, 190, false], [5, 185, false]]);
+        expect(stored.uniformSets).toBe(false);
+    });
+
+    it('keeps "same values for all sets" on when only the warm-up differs from the working sets', async () =>
+    {
+        const routine = await squatRoutine();
+        const controller = await open(routine.id);
+        controller.beginExercise(0);
+        controller.completeSet(0, 0);
+        controller.setWeightText(0, 1, '190');
+        controller.completeSet(0, 1);
+        controller.setWeightText(0, 2, '190');
+        controller.completeSet(0, 2);
+        await controller.finalizeExercise(0);
+        const stored = (await env.repository.getExercise(routine.slots[0].primary.id)) as Exercise;
+        expect([stored.uniformSets, stored.warmupCount, stored.setCount]).toEqual([true, 1, 2]);
+    });
+
+    it('keeps a skipped warm-up as a warm-up with its old numbers', async () =>
+    {
+        const routine = await squatRoutine();
+        const controller = await open(routine.id);
+        controller.beginExercise(0);
+        controller.skipSet(0, 0);
+        controller.completeSet(0, 1);
+        controller.completeSet(0, 2);
+        await controller.finalizeExercise(0);
+        const [logged] = await env.repository.getAllProgress();
+        expect(logged.sets.map((set) => [set.warmup, set.skipped])).toEqual([[true, true], [false, false], [false, false]]);
+        const stored = (await env.repository.getExercise(routine.slots[0].primary.id)) as Exercise;
+        expect(stored.sets[0]).toEqual(warm(5, 95));
+    });
+
+    it('remembers which sets are warm-ups when the workout is closed and resumed', async () =>
+    {
+        const routine = await squatRoutine();
+        const first = await open(routine.id);
+        first.beginExercise(0);
+        first.completeSet(0, 0);
+        await first.whenIdle();
+        first.dispose();
+        await first.whenIdle();
+        const second = await open(routine.id);
+        expect(second.current.slots[0].active.sets.map((set) => [set.warmup, set.completed])).toEqual([[true, true], [false, false], [false, false]]);
+    });
+});
+
 describe('SessionCodec', () =>
 {
     const pullUps = Exercise.uniform({ name: 'Pull-ups', sets: 2, value: 8, weight: 0 }).copy({ id: 10 });

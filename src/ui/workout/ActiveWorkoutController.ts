@@ -3,7 +3,7 @@ import { parseDoubleOrNull, roundToInt } from '../../domain/logic/NumberFormat';
 import * as PostWorkoutDefaults from '../../domain/logic/PostWorkoutDefaults';
 import * as UnitConversion from '../../domain/logic/UnitConversion';
 import * as WorkoutTiming from '../../domain/logic/WorkoutTiming';
-import { Exercise, ExerciseSet } from '../../domain/model/Exercise';
+import { Exercise, ExerciseSet, setLabel } from '../../domain/model/Exercise';
 import { LocalDate } from '../../domain/model/LocalDate';
 import { ProgressEntry } from '../../domain/model/Tracking';
 import { CompletionStatus, ExerciseMetric } from '../../domain/model/Units';
@@ -180,7 +180,8 @@ export class ActiveWorkoutController
                 defaultValue: set.value,
                 defaultWeight: set.weight,
                 note: set.note,
-                remainingSeconds: Math.max(roundToInt(set.value), 1)
+                remainingSeconds: Math.max(roundToInt(set.value), 1),
+                warmup: set.warmup
             }))
         });
     }
@@ -365,7 +366,7 @@ export class ActiveWorkoutController
         });
     }
 
-    // Each of these acts only from the status its button is shown in, so a repeated or late tap cannot reopen a logged exercise or discard one that is being saved.
+    // Each of these acts only from the status its button is shown in, so a repeated or late tap cannot reopen a logged exercise or discard one that is being saved. The exercises of a superset are trained together, so starting one starts every one of them that is still waiting: alternating between them needs all their sets on screen.
     beginExercise(slotIndex : number) : void
     {
         if (this.activeEntry(slotIndex)?.status !== 'PENDING')
@@ -373,7 +374,13 @@ export class ActiveWorkoutController
             return;
         }
         const now = this.now();
-        this.updateEntry(slotIndex, (entry) => entry.copy({ status: 'ACTIVE', startedAt: entry.startedAt ?? now, clock: entry.clock.start(now) }));
+        for (const member of this.subject.value.blockOf(slotIndex))
+        {
+            if (this.activeEntry(member)?.status === 'PENDING')
+            {
+                this.updateEntry(member, (entry) => entry.copy({ status: 'ACTIVE', startedAt: entry.startedAt ?? now, clock: entry.clock.start(now) }));
+            }
+        }
     }
 
     skipExercise(slotIndex : number) : void
@@ -434,7 +441,7 @@ export class ActiveWorkoutController
         // A new set just finished, so any rest still counting from the previous one is stale.
         this.setState((state) => state.copy({ rest: null }));
         this.syncNotification();
-        this.maybeStartRest(slotIndex);
+        this.maybeStartRest(slotIndex, setIndex);
     }
 
     // A timed set's clock goes back to its full target once the set is logged, so undoing it later starts afresh.
@@ -728,31 +735,57 @@ export class ActiveWorkoutController
 
     // --- Rest ---
 
-    private maybeStartRest(slotIndex : number) : void
+    private maybeStartRest(slotIndex : number, setIndex : number) : void
     {
         const entry = this.activeEntry(slotIndex);
-        if (entry == null || !this.userSettings.autoStartRestTimer || entry.restSeconds <= 0)
+        if (entry == null || !this.userSettings.autoStartRestTimer)
         {
             return;
         }
+        const training = this.trainingTogether(slotIndex);
+        if (training.length > 1)
+        {
+            this.maybeStartRoundRest(slotIndex, setIndex, training);
+            return;
+        }
         // No rest after the final set; the user is heading to the next exercise.
-        if (entry.allSetsResolved)
+        if (entry.restSeconds <= 0 || entry.allSetsResolved)
         {
             return;
         }
         this.startRest(slotIndex);
     }
 
-    startRest(slotIndex : number) : void
+    // The exercises of this slot's superset that are in progress right now, as slot positions, the slot itself included. One that is finished, skipped or not begun takes no part in the rounds.
+    private trainingTogether(slotIndex : number) : number[]
     {
-        const entry = this.activeEntry(slotIndex);
-        if (entry == null || entry.restSeconds <= 0)
+        return this.subject.value.blockOf(slotIndex).filter((member) => member === slotIndex || this.activeEntry(member)?.status === 'ACTIVE');
+    }
+
+    // In a superset the exercises are done back to back and the rest comes once per round: after the set that leaves every exercise with this round's set behind it. An exercise with fewer sets than the others simply sits the later rounds out. The rest lasts as long as the longest one asked for by the exercises in the round, and there is none after the last round, when the user moves on.
+    private maybeStartRoundRest(slotIndex : number, setIndex : number, training : readonly number[]) : void
+    {
+        const entries = training.map((member) => this.activeEntry(member)).filter((entry) : entry is ExerciseState => entry != null);
+        const inRound = entries.filter((entry) => entry.sets[setIndex] != null);
+        const roundDone = inRound.every((entry) => entry.sets[setIndex].resolved);
+        const seconds = Math.max(0, ...inRound.map((entry) => entry.restSeconds));
+        if (!roundDone || seconds <= 0 || entries.every((entry) => entry.allSetsResolved))
+        {
+            return;
+        }
+        this.startRest(slotIndex, seconds);
+    }
+
+    startRest(slotIndex : number, seconds : number | null = null) : void
+    {
+        const length = seconds ?? this.activeEntry(slotIndex)?.restSeconds ?? 0;
+        if (length <= 0)
         {
             return;
         }
         const now = this.now();
         this.setState((state) => state.copy({
-            rest: { slotIndex, targetSeconds: entry.restSeconds, endTimeMillis: now + entry.restSeconds * 1000, remainingSeconds: entry.restSeconds }
+            rest: { slotIndex, targetSeconds: length, endTimeMillis: now + length * 1000, remainingSeconds: length }
         }));
         this.syncNotification();
         this.ensureTicker();
@@ -889,9 +922,9 @@ export class ActiveWorkoutController
         const endedAt = Math.min(set.endTimeMillis ?? now, now);
         this.markSetDone(slotIndex, setIndex, target, endedAt);
         this.deps.cues.timerDone();
-        this.deps.notifier.alertIfBackgrounded('Set complete', `${entry.exercise.name} · set ${setIndex + 1} done`);
+        this.deps.notifier.alertIfBackgrounded('Set complete', `${entry.exercise.name} · ${setLabel(entry.sets, setIndex).toLowerCase()} done`);
         this.setState((state) => state.copy({ timeCheck: { slotIndex, setIndex, suggestedSeconds: target, askedAt: endedAt } }));
-        this.maybeStartRest(slotIndex);
+        this.maybeStartRest(slotIndex, setIndex);
     }
 
     private showCue(kind : CueKind) : void
@@ -961,7 +994,7 @@ export class ActiveWorkoutController
         const results = entry.sets.map((set) =>
         {
             const performed = set.completed && !set.skipped;
-            return new ExerciseSet(entry.resolveValue(set), entry.resolveWeight(set), '', !performed, performed ? set.completedAt : null);
+            return new ExerciseSet(entry.resolveValue(set), entry.resolveWeight(set), '', !performed, performed ? set.completedAt : null, set.warmup);
         });
         const performed = results.filter((set) => !set.skipped);
         // The exercise's clock stops at the tap, not when the save finishes, and only once the save has worked: a failed save leaves the exercise in progress.
@@ -993,7 +1026,8 @@ export class ActiveWorkoutController
                 defaultWeightUnit: exercise.weightUnit,
                 note: set.note,
                 performedValue: result.skipped ? null : result.value,
-                performedWeight: result.skipped ? null : result.weight
+                performedWeight: result.skipped ? null : result.weight,
+                warmup: set.warmup
             };
         });
         return {

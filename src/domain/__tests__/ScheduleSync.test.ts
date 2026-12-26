@@ -2,9 +2,10 @@ import { isUpToDate, mergeExercise, mergeValue, planScheduleUpdate, ScheduleUpda
 import { isFirstUpdate } from '../logic/SyncIdAlignment';
 import { Exercise, ExerciseSet, RepRange } from '../model/Exercise';
 import { LocalDate } from '../model/LocalDate';
+import { MuscleGroup } from '../model/MuscleGroup';
 import { Routine, RoutineSlot } from '../model/Routine';
 import { Schedule } from '../model/Schedule';
-import { ExerciseMetric } from '../model/Units';
+import { ExerciseMetric, WeightUnit } from '../model/Units';
 
 const start : LocalDate = LocalDate.of(2026, 10, 4);
 
@@ -439,5 +440,208 @@ describe('Updating from a code without sync ids', () =>
         expect([...plan.adopted.exercises].sort()).toEqual(['s-bench', 's-row']);
         const again = planScheduleUpdate(plan.schedule.copy({ id: 100 }), sender, plan.received);
         expect(again.adopted).toEqual({ schedule: false, routines: new Set(), exercises: new Set() });
+    });
+});
+
+describe('Merging warm-ups', () =>
+{
+    const warm = (reps : number, weight : number, note : string = '') : ExerciseSet => new ExerciseSet(reps, weight, note, false, null, true);
+    const base = exercise('a', 'Squat', 185);
+    const withWarmups = base.copy({ sets: [warm(5, 95), warm(3, 135), ...base.sets] });
+    const trainedSets = [new ExerciseSet(10, 200), new ExerciseSet(9, 200), new ExerciseSet(8, 205)];
+
+    it('gives an untouched exercise the warm-ups the sender added', () =>
+    {
+        const merged = mergeExercise(stored(base, 7), withWarmups, base);
+        expect(merged.sets).toEqual(withWarmups.sets);
+        expect([merged.warmupCount, merged.setCount]).toEqual([2, 3]);
+    });
+
+    it('adds them to a trained exercise as warm-ups, not as more working sets', () =>
+    {
+        const merged = mergeExercise(stored(base.copy({ sets: trainedSets }), 7), withWarmups, base, true);
+        expect(merged.sets).toEqual([warm(5, 95), warm(3, 135), ...trainedSets]);
+    });
+
+    it('keeps the recipient\'s own warm-ups when both changed them', () =>
+    {
+        const local = stored(base.copy({ sets: [warm(8, 45), ...trainedSets] }), 7);
+        expect(mergeExercise(local, withWarmups, base, true).sets).toEqual([warm(8, 45), ...trainedSets]);
+    });
+
+    it('takes away warm-ups the sender removed', () =>
+    {
+        const local = stored(withWarmups.copy({ sets: [warm(5, 95), warm(3, 135), ...trainedSets] }), 7);
+        expect(mergeExercise(local, base, withWarmups, true).sets).toEqual(trainedSets);
+    });
+
+    it('follows the sender\'s number of working sets without counting warm-ups into it', () =>
+    {
+        const local = stored(withWarmups.copy({ sets: [warm(5, 95), warm(3, 135), ...trainedSets] }), 7);
+        const fourSets = withWarmups.copy({ sets: [...withWarmups.sets, new ExerciseSet(10, 185)] });
+        const merged = mergeExercise(local, fourSets, withWarmups, true);
+        expect(merged.sets).toEqual([warm(5, 95), warm(3, 135), ...trainedSets, new ExerciseSet(8, 205)]);
+    });
+
+    // A code from the original app never carries warm-ups, so their absence on a first update says nothing about the sender's plan.
+    it('leaves a trained exercise\'s warm-ups alone when a first update carries none', () =>
+    {
+        const local = stored(withWarmups, 7);
+        expect(mergeExercise(local, exercise('a', 'Squat', 190), null, true).sets).toEqual(withWarmups.sets);
+        const senders = base.copy({ sets: [warm(6, 100), ...base.sets] });
+        expect(mergeExercise(local, senders, null, true).sets).toEqual([warm(6, 100), ...base.sets]);
+    });
+
+    it('does not take warm-ups written in the sender\'s other unit', () =>
+    {
+        const kilos = withWarmups.copy({ weightUnit: WeightUnit.KG });
+        const merged = mergeExercise(stored(base.copy({ sets: trainedSets }), 7), kilos, base, true);
+        expect([merged.warmupCount, merged.weightUnit]).toEqual([0, WeightUnit.LBS]);
+        expect(merged.sets).toEqual(trainedSets);
+    });
+
+    it('matches set notes within the warm-ups and within the working sets', () =>
+    {
+        const incoming = base.copy({ sets: [warm(5, 95, 'empty bar first'), new ExerciseSet(10, 185), new ExerciseSet(10, 185, 'pause'), new ExerciseSet(10, 185)] });
+        const local = stored(base.copy({ sets: [new ExerciseSet(10, 200, 'mine'), new ExerciseSet(10, 200), new ExerciseSet(10, 200)] }), 7);
+        const merged = mergeExercise(local, incoming, base, true);
+        expect(merged.sets.map((set) => [set.warmup, set.weight, set.note])).toEqual([[true, 95, 'empty bar first'], [false, 200, 'mine'], [false, 200, 'pause'], [false, 200, '']]);
+    });
+
+    it('lets "same values for all sets" follow the sender like any other setting', () =>
+    {
+        expect(mergeExercise(stored(base, 7), withWarmups.copy({ uniformSets: false }), base).uniformSets).toBe(false);
+        expect(mergeExercise(stored(base, 7), withWarmups, base).uniformSets).toBe(true);
+    });
+});
+
+describe('Merging bodyweight and muscle groups', () =>
+{
+    const dips = exercise('d', 'Dips', 0);
+    const weighted = dips.copy({ bodyweight: true });
+    const { CHEST, TRICEPS, SHOULDERS } = MuscleGroup;
+
+    it('follows the sender switching an exercise to bodyweight, and back', () =>
+    {
+        expect(mergeExercise(stored(dips, 7), weighted, dips).bodyweight).toBe(true);
+        expect(mergeExercise(stored(weighted, 7), dips, weighted).bodyweight).toBe(false);
+    });
+
+    it('keeps the recipient\'s own choice', () =>
+    {
+        expect(mergeExercise(stored(weighted, 7), dips, dips).bodyweight).toBe(true);
+        expect(mergeExercise(stored(dips, 7), weighted, weighted).bodyweight).toBe(false);
+    });
+
+    // The original app does not know the flag, so a first update without it must not switch it off.
+    it('leaves the flag alone when a first update does not carry it', () =>
+    {
+        expect(mergeExercise(stored(weighted, 7), dips, null).bodyweight).toBe(true);
+        expect(mergeExercise(stored(dips, 7), weighted, null).bodyweight).toBe(true);
+    });
+
+    it('never makes an exercise both barbell and bodyweight', () =>
+    {
+        const barbell = stored(dips.copy({ barExercise: true }), 7);
+        const merged = mergeExercise(barbell, weighted, dips);
+        expect([merged.barExercise, merged.bodyweight]).toEqual([true, false]);
+        const body = stored(weighted, 7);
+        const other = mergeExercise(body, dips.copy({ barExercise: true }), dips);
+        expect([other.barExercise, other.bodyweight]).toEqual([false, true]);
+    });
+
+    it('follows the sender\'s muscle groups unless the recipient retagged the exercise', () =>
+    {
+        const tagged = dips.copy({ muscleGroups: [CHEST] });
+        const retagged = tagged.copy({ muscleGroups: [TRICEPS, CHEST] });
+        expect(mergeExercise(stored(tagged, 7), retagged, tagged).muscleGroups).toEqual([CHEST, TRICEPS]);
+        expect(mergeExercise(stored(tagged.copy({ muscleGroups: [SHOULDERS] }), 7), retagged, tagged).muscleGroups).toEqual([SHOULDERS]);
+        expect(mergeExercise(stored(tagged, 7), dips, tagged).muscleGroups).toEqual([]);
+        // The same tags in another order are not a change.
+        expect(mergeExercise(stored(retagged, 7), tagged.copy({ muscleGroups: [CHEST, TRICEPS] }), retagged).muscleGroups).toEqual([CHEST, TRICEPS]);
+    });
+
+    it('leaves the recipient\'s muscle groups alone when a first update carries none', () =>
+    {
+        const tagged = stored(dips.copy({ muscleGroups: [CHEST] }), 7);
+        expect(mergeExercise(tagged, dips, null).muscleGroups).toEqual([CHEST]);
+        expect(mergeExercise(tagged, dips.copy({ muscleGroups: [TRICEPS] }), null).muscleGroups).toEqual([TRICEPS]);
+    });
+});
+
+describe('Merging supersets', () =>
+{
+    const curl = exercise('a', 'Curl');
+    const raise = exercise('b', 'Raise');
+    const lunge = exercise('c', 'Lunge');
+
+    // A "Legs" routine with the given exercises and group numbers; a stored one when it has an id.
+    function legs(groups : number[], id : number = 0, items : Exercise[] = [curl, raise, lunge]) : Routine
+    {
+        return new Routine({ id, syncId: 'r1', name: 'Legs', slots: items.map((item, index) => new RoutineSlot([id === 0 ? item : stored(item, index + 1)], 0, groups[index])) });
+    }
+
+    function merged(own : Routine, sender : Routine, base : Routine | null) : ScheduleUpdatePlan
+    {
+        return planScheduleUpdate(schedule({ 0: [own] }, 100), schedule({ 0: [sender] }), base == null ? null : schedule({ 0: [base] }));
+    }
+
+    it('links the recipient\'s slots when the sender made a superset', () =>
+    {
+        const plan = merged(legs([0, 0, 0], 10), legs([1, 1, 0]), legs([0, 0, 0]));
+        expect(routineOn(plan, 0, 'Legs').groups).toEqual([1, 1, 0]);
+        expect(plan.changedRoutines.map((item) => item.name)).toEqual(['Legs']);
+        expect(plan.summary).toMatchObject({ routinesChanged: 1, exercisesChanged: 0, exercisesAdded: 0 });
+    });
+
+    it('unlinks them when the sender split it', () =>
+    {
+        const plan = merged(legs([1, 1, 0], 10), legs([0, 0, 0]), legs([1, 1, 0]));
+        expect(routineOn(plan, 0, 'Legs').hasSupersets).toBe(false);
+        expect(plan.summary.routinesChanged).toBe(1);
+    });
+
+    it('keeps the recipient\'s own linking when both changed it', () =>
+    {
+        const plan = merged(legs([0, 1, 1], 10), legs([1, 1, 0]), legs([0, 0, 0]));
+        expect(routineOn(plan, 0, 'Legs').groups).toEqual([0, 1, 1]);
+        expect(isUpToDate(plan.summary)).toBe(true);
+    });
+
+    it('keeps a superset the recipient made when the sender changed nothing', () =>
+    {
+        const plan = merged(legs([1, 1, 1], 10), legs([0, 0, 0]), legs([0, 0, 0]));
+        expect(routineOn(plan, 0, 'Legs').groups).toEqual([1, 1, 1]);
+        expect(isUpToDate(plan.summary)).toBe(true);
+    });
+
+    // A sender that predates supersets links nothing, which on a first update says nothing about the plan.
+    it('takes the sender\'s supersets on a first update, unless the sender has none', () =>
+    {
+        expect(routineOn(merged(legs([0, 1, 1], 10), legs([1, 1, 0]), null), 0, 'Legs').groups).toEqual([1, 1, 0]);
+        expect(routineOn(merged(legs([0, 1, 1], 10), legs([0, 0, 0]), null), 0, 'Legs').groups).toEqual([0, 1, 1]);
+    });
+
+    it('puts an exercise the sender added to a superset into it', () =>
+    {
+        const pair = [curl, raise];
+        const plan = merged(legs([1, 1], 10, pair), legs([1, 1, 1], 0, [curl, lunge, raise]), legs([1, 1], 0, pair));
+        const result = routineOn(plan, 0, 'Legs');
+        expect(slotNames(result)).toEqual(['Curl', 'Lunge', 'Raise']);
+        expect(result.groups).toEqual([1, 1, 1]);
+    });
+
+    it('leaves a superset whole when the sender adds an exercise after it', () =>
+    {
+        const pair = [curl, raise];
+        const plan = merged(legs([1, 1], 10, pair), legs([1, 1, 0], 0, [curl, raise, lunge]), legs([1, 1], 0, pair));
+        expect(routineOn(plan, 0, 'Legs').groups).toEqual([1, 1, 0]);
+    });
+
+    it('carries the links of a routine that is new to the recipient', () =>
+    {
+        const other = new Routine({ id: 11, syncId: 'r0', name: 'Other', slots: [RoutineSlot.single(stored(exercise('z', 'Plank'), 9))] });
+        const plan = planScheduleUpdate(schedule({ 1: [other] }, 100), schedule({ 0: [legs([1, 1, 0])], 1: [new Routine({ syncId: 'r0', name: 'Other', slots: [RoutineSlot.single(exercise('z', 'Plank'))] })] }), null);
+        expect(routineOn(plan, 0, 'Legs').groups).toEqual([1, 1, 0]);
     });
 });

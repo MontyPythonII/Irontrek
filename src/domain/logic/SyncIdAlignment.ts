@@ -1,5 +1,5 @@
 import { Exercise } from '../model/Exercise';
-import { Routine, RoutineSlot } from '../model/Routine';
+import { Routine } from '../model/Routine';
 import { Schedule } from '../model/Schedule';
 
 /*
@@ -227,11 +227,11 @@ class SyncIdAligner
         const relabel = (item : Exercise | Routine, adopted : ReadonlyMap<string, string>) : string => adopted.get(item.syncId) ?? item.syncId;
         const localDays = this.local.days.map((day) => day.map((routine) => routine.copy({
             syncId: relabel(routine, adoptedRoutines),
-            slots: routine.slots.map((slot) => new RoutineSlot(slot.options.map((option) => option.copy({ syncId: relabel(option, adoptedExercises) })), slot.safePreferredIndex))
+            slots: routine.slots.map((slot) => slot.copy({ options: slot.options.map((option) => option.copy({ syncId: relabel(option, adoptedExercises) })), preferredIndex: slot.safePreferredIndex }))
         })));
         const incomingDays = this.incoming.days.map((day) => day.map((routine) => routine.copy({
             syncId: this.idOf(routine),
-            slots: routine.slots.map((slot) => new RoutineSlot(slot.options.map((option) => option.copy({ syncId: this.idOf(option) })), slot.safePreferredIndex))
+            slots: routine.slots.map((slot) => slot.copy({ options: slot.options.map((option) => option.copy({ syncId: this.idOf(option) })), preferredIndex: slot.safePreferredIndex }))
         })));
         return {
             local: this.local.copy({ syncId: scheduleId, days: localDays }),

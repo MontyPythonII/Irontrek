@@ -26,11 +26,12 @@ export interface SetStateFields
     prepEndMillis : number | null;
     completedAt : number | null;
     actualSeconds : number | null;
+    warmup : boolean;
 }
 
 /*
  * SetState
- * Live state of one set: the stored defaults it started from, what the user typed (in the exercise's current display units), whether it is done or skipped, and the countdown state for time-based sets. completedAt is when it was marked done; it outlives an "Edit" so correcting a number does not move the set in time. actualSeconds is how long a timed set really went, as the user confirmed it, which is what gets logged in place of the target.
+ * Live state of one set: the stored defaults it started from, what the user typed (in the exercise's current display units), whether it is done or skipped, and the countdown state for time-based sets. completedAt is when it was marked done; it outlives an "Edit" so correcting a number does not move the set in time. actualSeconds is how long a timed set really went, as the user confirmed it, which is what gets logged in place of the target. warmup comes from the exercise's own set list and is logged with the set.
  */
 export class SetState implements SetStateFields
 {
@@ -46,6 +47,7 @@ export class SetState implements SetStateFields
     readonly prepEndMillis : number | null;
     readonly completedAt : number | null;
     readonly actualSeconds : number | null;
+    readonly warmup : boolean;
 
     constructor(init : Pick<SetStateFields, 'defaultValue' | 'defaultWeight' | 'note'> & Partial<SetStateFields>)
     {
@@ -61,6 +63,7 @@ export class SetState implements SetStateFields
         this.prepEndMillis = init.prepEndMillis ?? null;
         this.completedAt = init.completedAt ?? null;
         this.actualSeconds = init.actualSeconds ?? null;
+        this.warmup = init.warmup ?? false;
     }
 
     copy(changes : Partial<SetStateFields>) : SetState
@@ -82,7 +85,8 @@ export class SetState implements SetStateFields
             endTimeMillis: this.endTimeMillis,
             prepEndMillis: this.prepEndMillis,
             completedAt: this.completedAt,
-            actualSeconds: this.actualSeconds
+            actualSeconds: this.actualSeconds,
+            warmup: this.warmup
         };
     }
 
@@ -427,6 +431,12 @@ export class WorkoutUiState implements WorkoutUiStateFields
         });
     }
 
+    // The slots trained together with the one at this position (a superset or circuit), itself included; just the slot when it stands alone.
+    blockOf(slotIndex : number) : number[]
+    {
+        return this.routine?.blockOf(slotIndex) ?? [slotIndex];
+    }
+
     get resolvedCount() : number
     {
         return this.slots.filter((slot) => slot.active.status === 'COMPLETED' || slot.active.status === 'SKIPPED').length;
@@ -593,7 +603,13 @@ function encodeEntry(entry : ExerciseState) : Record<string, unknown>
     }
     if (entry.performed != null)
     {
-        json.performed = entry.performed.map((set) => ({ value: set.value, weight: set.weight, skipped: set.skipped, ...optionalTimes({ completedAt: set.completedAt }) }));
+        json.performed = entry.performed.map((set) => ({
+            value: set.value,
+            weight: set.weight,
+            skipped: set.skipped,
+            ...(set.warmup ? { warmup: true } : {}),
+            ...optionalTimes({ completedAt: set.completedAt })
+        }));
     }
     return json;
 }
@@ -621,7 +637,14 @@ function decodeEntry(json : JsonObject, fresh : ExerciseState) : ExerciseState
     const performedArray = json.optJSONArray('performed');
     const performed = performedArray == null
         ? null
-        : performedArray.objects().map((item) => new ExerciseSet(item.optDouble('value', 0), item.optDouble('weight', 0), '', item.optBoolean('skipped', false), optionalTime(item, 'completedAt')));
+        : performedArray.objects().map((item) => new ExerciseSet(
+            item.optDouble('value', 0),
+            item.optDouble('weight', 0),
+            '',
+            item.optBoolean('skipped', false),
+            optionalTime(item, 'completedAt'),
+            item.optBoolean('warmup', false)
+        ));
     const statusText = json.optString('status', 'PENDING');
     const progressEntryId = json.has('progressEntryId') ? json.optLong('progressEntryId') : 0;
     return fresh.copy({

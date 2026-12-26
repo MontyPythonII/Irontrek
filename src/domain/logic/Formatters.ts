@@ -31,6 +31,26 @@ export function weight(value : number, unit? : WeightUnit) : string
     return unit == null ? number(value) : `${number(value)} ${unit.label}`;
 }
 
+// What a set is loaded with. A bodyweight exercise only records what was added on top of the body, so nothing added reads "Bodyweight" and 25 reads "BW + 25 lbs".
+export function load(value : number, unit : WeightUnit, bodyweight : boolean) : string
+{
+    if (!bodyweight)
+    {
+        return weight(value, unit);
+    }
+    return value > 0 ? `BW + ${weight(value, unit)}` : 'Bodyweight';
+}
+
+// The same without a unit, for lists where every set is in one unit: "BW", "BW+25" or "135".
+function compactLoad(value : number, bodyweight : boolean) : string
+{
+    if (!bodyweight)
+    {
+        return weight(value);
+    }
+    return value > 0 ? `BW+${weight(value)}` : 'BW';
+}
+
 // Rep counts are whole, durations use seconds or m:ss, distances carry their unit and roll over to km when metric.
 export function metricValue(metric : ExerciseMetric, value : number, distanceUnit : DistanceUnit = DistanceUnit.METERS) : string
 {
@@ -91,6 +111,18 @@ export function elapsed(seconds : number) : string
     return `${Math.trunc(safe / 3600)}:${String(minutes).padStart(2, '0')}:${String(safe % 60).padStart(2, '0')}`;
 }
 
+// A length of time in everyday words, to the minute: "45 min", "1 h 5 min", "2 h". Anything above zero reads as at least a minute, since a workout that happened is never shown as nothing.
+export function longDuration(seconds : number) : string
+{
+    const minutes = seconds <= 0 ? 0 : Math.max(Math.round(seconds / 60), 1);
+    if (minutes < 60)
+    {
+        return `${minutes} min`;
+    }
+    const remainder = minutes % 60;
+    return remainder === 0 ? `${Math.trunc(minutes / 60)} h` : `${Math.trunc(minutes / 60)} h ${remainder} min`;
+}
+
 // How an exercise went on the clock as short phrases, such as "took 6:12" and "avg rest 1:40". Empty when nothing was timed.
 export function timingParts(durationSeconds : number | null, averageRestSeconds : number | null) : string[]
 {
@@ -137,22 +169,33 @@ export function restLabel(seconds : number) : string
     return remainder === 0 ? `${minutes}m` : `${minutes}m ${remainder}s`;
 }
 
-// Card summary such as "3 sets × 10 · 135 lbs" or a range when sets differ.
+// "2 warm-ups", put in front of a summary of the working sets; null when there are none.
+function warmupPrefix(warmups : number) : string | null
+{
+    return warmups > 0 ? count(warmups, 'warm-up') : null;
+}
+
+function joinParts(parts : readonly (string | null)[]) : string
+{
+    return parts.filter((part) => part != null).join(' · ');
+}
+
+// Card summary such as "3 sets × 10 · 135 lbs" or a range when sets differ. It describes the working sets; warm-ups are only counted, as in "2 warm-ups · 3 sets × 5 · 225 lbs".
 export function setsSummary(exercise : Exercise) : string
 {
-    const sets = exercise.sets;
+    const sets = exercise.workingSets;
+    const warmups = warmupPrefix(exercise.warmupCount);
     if (sets.length === 0)
     {
-        return '0 sets';
+        return warmups ?? '0 sets';
     }
-    const showWeight = exercise.hasWeight;
+    const showWeight = exercise.hasWeight || exercise.bodyweight;
     const format = (value : number) : string => metricValue(exercise.metric, value, exercise.distanceUnit);
     const first = sets[0];
     // The sets themselves decide, not the exercise's uniform flag: defaults carried over from a workout can differ per set while an older database still has the flag on.
     if (sets.every((set) => set.value === first.value && set.weight === first.weight))
     {
-        const base = `${sets.length} sets × ${format(first.value)}`;
-        return showWeight ? `${base} · ${weight(first.weight, exercise.weightUnit)}` : base;
+        return joinParts([warmups, `${sets.length} sets × ${format(first.value)}`, showWeight ? load(first.weight, exercise.weightUnit, exercise.bodyweight) : null]);
     }
     const values = sets.map((set) => set.value);
     const minValue = Math.min(...values);
@@ -160,38 +203,40 @@ export function setsSummary(exercise : Exercise) : string
     const valueText = minValue === maxValue ? format(minValue) : `${format(minValue)}–${format(maxValue)}`;
     if (!showWeight)
     {
-        return `${sets.length} sets · ${valueText}`;
+        return joinParts([warmups, `${sets.length} sets`, valueText]);
     }
     const weights = sets.map((set) => set.weight);
     const minWeight = Math.min(...weights);
     const maxWeight = Math.max(...weights);
-    const weightText = minWeight === maxWeight ? weight(minWeight) : `${weight(minWeight)}–${weight(maxWeight)}`;
-    return `${sets.length} sets · ${valueText} · ${weightText} ${exercise.weightUnit.label}`;
+    const weightText = minWeight === maxWeight
+        ? load(minWeight, exercise.weightUnit, exercise.bodyweight)
+        : `${exercise.bodyweight ? 'BW + ' : ''}${weight(minWeight)}–${weight(maxWeight)} ${exercise.weightUnit.label}`;
+    return joinParts([warmups, `${sets.length} sets`, valueText, weightText]);
 }
 
-// Compact performed summary for a finished exercise card, excluding skipped sets.
-export function performedSummary(metric : ExerciseMetric, sets : readonly ExerciseSet[], weightUnit : WeightUnit, distanceUnit : DistanceUnit) : string
+// Compact performed summary for a finished exercise card. Skipped sets are left out and warm-ups are only counted, so the numbers shown are the work that was done.
+export function performedSummary(metric : ExerciseMetric, sets : readonly ExerciseSet[], weightUnit : WeightUnit, distanceUnit : DistanceUnit, bodyweight : boolean = false) : string
 {
-    const performed = sets.filter((set) => !set.skipped);
+    const done = sets.filter((set) => !set.skipped);
+    const performed = done.filter((set) => !set.warmup);
+    const warmups = warmupPrefix(done.length - performed.length);
     if (performed.length === 0)
     {
-        return 'No sets performed';
+        return warmups ?? 'No sets performed';
     }
-    const showWeight = performed.some((set) => set.weight > 0);
+    const showWeight = bodyweight || performed.some((set) => set.weight > 0);
     const first = performed[0];
     const allSame = performed.every((set) => set.value === first.value && set.weight === first.weight);
     if (allSame)
     {
-        const base = `${performed.length} sets × ${metricValue(metric, first.value, distanceUnit)}`;
-        return showWeight ? `${base} · ${weight(first.weight, weightUnit)}` : base;
+        return joinParts([warmups, `${performed.length} sets × ${metricValue(metric, first.value, distanceUnit)}`, showWeight ? load(first.weight, weightUnit, bodyweight) : null]);
     }
-    return performed
-        .map((set) =>
-        {
-            const value = metricValue(metric, set.value, distanceUnit);
-            return showWeight ? `${value} × ${weight(set.weight)}` : value;
-        })
-        .join(' · ');
+    const each = performed.map((set) =>
+    {
+        const value = metricValue(metric, set.value, distanceUnit);
+        return showWeight ? `${value} × ${compactLoad(set.weight, bodyweight)}` : value;
+    });
+    return joinParts([warmups, ...each]);
 }
 
 // Calendar-day based relative label so a late-night session still reads as "Yesterday" the next morning.

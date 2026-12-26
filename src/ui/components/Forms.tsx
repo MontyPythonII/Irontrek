@@ -117,33 +117,27 @@ interface NumberFieldProps
     dense? : boolean;
 }
 
-// Numeric entry shared by every set field. Digits only unless allowDecimal, which also switches to a keyboard with a decimal point. The placeholder shows the value used when the field is left empty.
+// Numeric entry shared by every set field. Digits only unless allowDecimal, which also switches to a keyboard with a decimal point. The placeholder shows the value used when the field is left empty. The input always sits in a plain view that takes the caller's style: Paper's input grows to any height it is offered, so as the direct child of a row it stretched to match a taller neighbour (a weight field with a helper line under it), whatever the row's alignment said.
 export function NumberField({ value, label, placeholder, helper, allowDecimal, onValueChange, suffix, style, testID, error = false, disabled = false, dense = false } : NumberFieldProps) : React.JSX.Element
 {
-    const input = (
-        <TextInput
-            mode="outlined"
-            label={label}
-            placeholder={placeholder}
-            value={value}
-            onChangeText={(text) => onValueChange(sanitizeNumber(text, allowDecimal))}
-            keyboardType={allowDecimal ? 'decimal-pad' : 'number-pad'}
-            right={suffix != null && suffix.length > 0 ? <TextInput.Affix text={suffix} /> : undefined}
-            style={helper != null ? undefined : [styles.numberField, style]}
-            dense={dense}
-            error={error}
-            disabled={disabled}
-            testID={testID}
-        />
-    );
-    if (helper == null)
-    {
-        return input;
-    }
     return (
         <View style={[styles.numberField, style]}>
-            {input}
-            <HelperText type="info" style={styles.helper} testID={testID != null ? `${testID}-helper` : undefined}>{helper}</HelperText>
+            <TextInput
+                mode="outlined"
+                label={label}
+                placeholder={placeholder}
+                value={value}
+                onChangeText={(text) => onValueChange(sanitizeNumber(text, allowDecimal))}
+                keyboardType={allowDecimal ? 'decimal-pad' : 'number-pad'}
+                right={suffix != null && suffix.length > 0 ? <TextInput.Affix text={suffix} /> : undefined}
+                dense={dense}
+                error={error}
+                disabled={disabled}
+                testID={testID}
+            />
+            {helper != null
+                ? <HelperText type="info" style={styles.helper} testID={testID != null ? `${testID}-helper` : undefined}>{helper}</HelperText>
+                : null}
         </View>
     );
 }
@@ -194,8 +188,37 @@ export function SegmentedRow<T>({ options, selected, onSelect, style, testIDPref
     );
 }
 
+interface ChoiceChipProps
+{
+    label : string;
+    selected : boolean;
+    onPress : () => void;
+    testID? : string;
+}
+
+// Tappable pill for choosing from a short fixed list: filled when chosen, outlined when not. Muscle groups use it as a multi-select and the list filters as a single one. The fill is the accent itself, not a container tone: on the silver palette a container is too close to the page for a chosen chip to stand out among the others, and a check mark would change the chip's width and reflow a wrapped row on every tap.
+export function ChoiceChip({ label, selected, onPress, testID } : ChoiceChipProps) : React.JSX.Element
+{
+    const theme = useAppTheme();
+    const background = selected ? theme.colors.primary : 'transparent';
+    return (
+        <Pressable
+            onPress={onPress}
+            accessibilityRole="checkbox"
+            accessibilityState={{ checked: selected }}
+            accessibilityLabel={label}
+            testID={testID}
+            hitSlop={6}
+            style={[styles.choiceChip, { backgroundColor: background, borderColor: selected ? theme.colors.primary : theme.colors.outline }]}
+        >
+            <Text variant="labelLarge" style={{ color: selected ? theme.colors.onPrimary : theme.colors.onSurfaceVariant }}>{label}</Text>
+        </Pressable>
+    );
+}
+
 const styles = StyleSheet.create({
     flex: { flex: 1 },
+    choiceChip: { borderWidth: 1, borderRadius: 8, paddingHorizontal: 12, minHeight: 32, justifyContent: 'center' },
     track: { width: TRACK_WIDTH, height: TRACK_HEIGHT, borderRadius: TRACK_HEIGHT / 2, borderWidth: 2 },
     thumb: { position: 'absolute', borderRadius: 12 },
     toggleRow: { flexDirection: 'row', alignItems: 'center', paddingVertical: 6, gap: 12 },

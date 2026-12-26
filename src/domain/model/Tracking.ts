@@ -145,10 +145,16 @@ export class ProgressEntry implements ProgressEntryFields
         });
     }
 
-    // Only sets the user actually performed contribute to statistics; skipped sets keep their placeholder values.
+    // Every set the user actually did, warm-ups included; skipped sets keep their placeholder values.
     get performedSets() : ExerciseSet[]
     {
         return this.sets.filter((set) => !set.skipped);
+    }
+
+    // The performed sets that count toward statistics. Warm-ups are logged so the day reads as it happened, but they would drag averages down and pad the set count.
+    get workingSets() : ExerciseSet[]
+    {
+        return this.sets.filter((set) => !set.skipped && !set.warmup);
     }
 }
 

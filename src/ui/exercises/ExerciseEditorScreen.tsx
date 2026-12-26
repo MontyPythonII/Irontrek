@@ -4,16 +4,17 @@ import { ScrollView, StyleSheet, View } from 'react-native';
 import { Button, Divider, Icon, IconButton, Text, TextInput } from 'react-native-paper';
 import { MINUTES_DIGITS, SECONDS_DIGITS } from '../../domain/logic/Durations';
 import * as Formatters from '../../domain/logic/Formatters';
+import { MuscleGroup } from '../../domain/model/MuscleGroup';
 import { DistanceUnit, ExerciseMetric, WeightUnit } from '../../domain/model/Units';
 import { useAppContainer, useObservable, useViewModel } from '../common/AppContext';
-import { AppCard, EmptyState, LoadingBox, SectionLabel } from '../components/Common';
+import { AppCard, ChipRow, EmptyState, LoadingBox, SectionLabel } from '../components/Common';
 import { DurationPickerDialog, TextPromptDialog } from '../components/Dialogs';
-import { NumberField, SegmentedRow, SegmentOption, ToggleRow } from '../components/Forms';
+import { ChoiceChip, NumberField, SegmentedRow, SegmentOption, ToggleRow } from '../components/Forms';
 import { ScreenScaffold } from '../components/ScreenScaffold';
 import { RootParamList, useAppNavigation } from '../navigation/Routes';
 import { useAppTheme } from '../theme/AppTheme';
 import { AppIcons } from '../theme/Icons';
-import { ExerciseEditorViewModel, initialEditorState, SetDraft } from './ExerciseEditorViewModel';
+import { ExerciseEditorState, ExerciseEditorViewModel, initialEditorState, MAX_WARMUPS, SetDraft } from './ExerciseEditorViewModel';
 
 const METRIC_OPTIONS : SegmentOption<ExerciseMetric>[] = ExerciseMetric.entries.map((metric) => ({ value: metric, label: metric.displayName, key: metric.storageKey }));
 const WEIGHT_OPTIONS : SegmentOption<WeightUnit>[] = WeightUnit.entries.map((unit) => ({ value: unit, label: unit.label, key: unit.storageKey }));
@@ -22,9 +23,30 @@ const DISTANCE_OPTIONS : SegmentOption<DistanceUnit>[] = DistanceUnit.entries.ma
 // Width the set note button occupies in its row; the second row reserves the same so the fields line up.
 const NOTE_BUTTON_WIDTH = 48;
 
+// The set whose note is being edited: the one row shared by every set, a working set, or a warm-up.
+type NoteTarget = { readonly kind : 'uniform' } | { readonly kind : 'set' | 'warmup'; readonly index : number };
+
+function noteOf(state : ExerciseEditorState, target : NoteTarget) : string
+{
+    if (target.kind === 'uniform')
+    {
+        return state.uniform.note;
+    }
+    return (target.kind === 'warmup' ? state.warmups : state.perSet)[target.index]?.note ?? '';
+}
+
+function noteTitle(target : NoteTarget) : string
+{
+    if (target.kind === 'uniform')
+    {
+        return 'Set note';
+    }
+    return target.kind === 'warmup' ? `Note for warm-up ${target.index + 1}` : `Note for set ${target.index + 1}`;
+}
+
 /*
  * ExerciseEditorScreen
- * Full-screen form to create or edit an exercise: identity, metric, units, set defaults (uniform or per set), barbell per-side helper, per-set notes, an optional suggested rep range, and rest duration.
+ * Full-screen form to create or edit an exercise: identity, metric, units, muscle groups, set defaults (uniform or per set), the barbell per-side helper or bodyweight loading, warm-up sets, per-set notes, an optional suggested rep range, and rest duration.
  */
 export function ExerciseEditorScreen() : React.JSX.Element
 {
@@ -35,7 +57,24 @@ export function ExerciseEditorScreen() : React.JSX.Element
     const state = useObservable(viewModel.state, initialEditorState());
     const theme = useAppTheme();
     const [showRestDialog, setShowRestDialog] = useState<boolean>(false);
-    const [noteTarget, setNoteTarget] = useState<number | null>(null);
+    const [noteTarget, setNoteTarget] = useState<NoteTarget | null>(null);
+
+    const saveNote = (target : NoteTarget, note : string) : void =>
+    {
+        const withNote = (draft : SetDraft) : SetDraft => ({ ...draft, note });
+        if (target.kind === 'uniform')
+        {
+            viewModel.updateUniform(withNote);
+        }
+        else if (target.kind === 'warmup')
+        {
+            viewModel.updateWarmup(target.index, withNote);
+        }
+        else
+        {
+            viewModel.updateSet(target.index, withNote);
+        }
+    };
 
     useEffect(() =>
     {
@@ -84,6 +123,19 @@ export function ExerciseEditorScreen() : React.JSX.Element
                     ) : null}
                 </View>
 
+                <SectionLabel text="Muscle groups" />
+                <ChipRow style={styles.muscles}>
+                    {MuscleGroup.entries.map((group) => (
+                        <ChoiceChip
+                            key={group.storageKey}
+                            label={group.displayName}
+                            selected={state.muscleGroups.includes(group)}
+                            onPress={() => viewModel.toggleMuscleGroup(group)}
+                            testID={`muscle-${group.storageKey}`}
+                        />
+                    ))}
+                </ChipRow>
+
                 <SectionLabel text="Sets" />
                 <AppCard>
                     <NumberField value={state.setCount} label="Number of sets" allowDecimal={false} onValueChange={(text) => viewModel.setSetCount(text)} testID="setCount" style={styles.noFlex} />
@@ -96,6 +148,13 @@ export function ExerciseEditorScreen() : React.JSX.Element
                         subtitle={`Shows a per-side plate helper (${Formatters.number(state.weightUnit.barWeight)} ${state.weightUnit.label} bar)`}
                         testID="barToggle"
                     />
+                    <ToggleRow
+                        title="Bodyweight exercise"
+                        checked={state.bodyweight}
+                        onCheckedChange={(value) => viewModel.setBodyweight(value)}
+                        subtitle="The weight is what you add to your body, such as a belt or vest. Leave it empty for bodyweight only."
+                        testID="bodyweightToggle"
+                    />
                     <Divider style={styles.divider} />
                     {state.uniformSets ? (
                         <SetInputRow
@@ -105,8 +164,9 @@ export function ExerciseEditorScreen() : React.JSX.Element
                             weightUnit={state.weightUnit}
                             distanceUnit={state.distanceUnit}
                             barExercise={state.barExercise}
+                            bodyweight={state.bodyweight}
                             onChange={(transform) => viewModel.updateUniform(transform)}
-                            onEditNote={() => setNoteTarget(-1)}
+                            onEditNote={() => setNoteTarget({ kind: 'uniform' })}
                             testPrefix="uniform"
                         />
                     ) : shownSets.map((draft, index) => (
@@ -118,12 +178,43 @@ export function ExerciseEditorScreen() : React.JSX.Element
                                 weightUnit={state.weightUnit}
                                 distanceUnit={state.distanceUnit}
                                 barExercise={state.barExercise}
+                                bodyweight={state.bodyweight}
                                 onChange={(transform) => viewModel.updateSet(index, transform)}
-                                onEditNote={() => setNoteTarget(index)}
+                                onEditNote={() => setNoteTarget({ kind: 'set', index })}
                                 testPrefix={`set${index + 1}`}
                             />
                         </View>
                     ))}
+                </AppCard>
+
+                <SectionLabel text="Warm-up sets" />
+                <AppCard testID="warmupCard">
+                    <Text variant="bodySmall" style={{ color: theme.colors.onSurfaceVariant }}>
+                        Optional. Done before the sets above and logged with them, but left out of your records, volume and one-rep-max estimates.
+                    </Text>
+                    {state.warmups.map((draft, index) => (
+                        <View key={index} style={styles.warmupRow}>
+                            <SetInputRow
+                                label={`Warm-up ${index + 1}`}
+                                draft={draft}
+                                metric={state.metric}
+                                weightUnit={state.weightUnit}
+                                distanceUnit={state.distanceUnit}
+                                barExercise={state.barExercise}
+                                bodyweight={state.bodyweight}
+                                onChange={(transform) => viewModel.updateWarmup(index, transform)}
+                                onEditNote={() => setNoteTarget({ kind: 'warmup', index })}
+                                onRemove={() => viewModel.removeWarmup(index)}
+                                testPrefix={`warmup${index + 1}`}
+                            />
+                        </View>
+                    ))}
+                    <View style={styles.warmupActions}>
+                        <Button mode="text" icon={AppIcons.add} compact onPress={() => viewModel.addWarmup()} disabled={state.warmups.length >= MAX_WARMUPS} testID="addWarmup">Add warm-up</Button>
+                        {state.metric === ExerciseMetric.REPS && !state.bodyweight ? (
+                            <Button mode="text" icon={AppIcons.bolt} compact onPress={() => viewModel.suggestWarmups()} testID="suggestWarmups">Suggest from working set</Button>
+                        ) : null}
+                    </View>
                 </AppCard>
 
                 {state.metric === ExerciseMetric.REPS ? (
@@ -157,7 +248,6 @@ export function ExerciseEditorScreen() : React.JSX.Element
         );
     };
 
-    const noteInitial = noteTarget == null ? '' : (noteTarget < 0 ? state.uniform.note : state.perSet[noteTarget]?.note ?? '');
     return (
         <ScreenScaffold title={state.isEdit ? 'Edit exercise' : 'New exercise'} onBack={() => navigation.goBack()} actions={saveAction} errorMessage={state.errorMessage} insetBottom testID="exerciseEditor">
             {body()}
@@ -177,20 +267,13 @@ export function ExerciseEditorScreen() : React.JSX.Element
             ) : null}
             {noteTarget != null ? (
                 <TextPromptDialog
-                    title={noteTarget < 0 ? 'Set note' : `Note for set ${noteTarget + 1}`}
-                    label="e.g. warmup, slow tempo, drop set"
-                    initialValue={noteInitial}
+                    title={noteTitle(noteTarget)}
+                    label="e.g. slow tempo, drop set, pause at the bottom"
+                    initialValue={noteOf(state, noteTarget)}
                     allowClear
                     onConfirm={(note) =>
                     {
-                        if (noteTarget < 0)
-                        {
-                            viewModel.updateUniform((draft) => ({ ...draft, note }));
-                        }
-                        else
-                        {
-                            viewModel.updateSet(noteTarget, (draft) => ({ ...draft, note }));
-                        }
+                        saveNote(noteTarget, note);
                         setNoteTarget(null);
                     }}
                     onDismiss={() => setNoteTarget(null)}
@@ -238,24 +321,40 @@ interface SetInputRowProps
     weightUnit : WeightUnit;
     distanceUnit : DistanceUnit;
     barExercise : boolean;
+    bodyweight : boolean;
     onChange : (transform : (draft : SetDraft) => SetDraft) => void;
     onEditNote : () => void;
+    onRemove? : () => void;
     testPrefix : string;
 }
 
-// One set's inputs. Time uses a minutes/seconds pair; reps and distance use a single value field; weight always shows and barbell lifts add per side.
-function SetInputRow({ label, draft, metric, weightUnit, distanceUnit, barExercise, onChange, onEditNote, testPrefix } : SetInputRowProps) : React.JSX.Element
+// One set's inputs. Time uses a minutes/seconds pair; reps and distance use a single value field; weight always shows and barbell lifts add per side. A bodyweight exercise labels the weight as what is added, since the lifter's own weight is never entered.
+function SetInputRow({ label, draft, metric, weightUnit, distanceUnit, barExercise, bodyweight, onChange, onEditNote, onRemove, testPrefix } : SetInputRowProps) : React.JSX.Element
 {
     const theme = useAppTheme();
     const hasNote = draft.note.trim().length > 0;
     // Never more than two fields per row so the numbers stay readable. Time needs its minutes/seconds pair up top, which pushes weight down a row; per side always sits beside or under weight.
     const weightOnFirstRow = metric !== ExerciseMetric.TIME;
     const weightField = (
-        <NumberField value={draft.weight} label="Weight" allowDecimal suffix={weightUnit.label} onValueChange={(text) => onChange((current) => ({ ...current, weight: text }))} testID={`${testPrefix}-weight`} />
+        <NumberField
+            value={draft.weight}
+            label={bodyweight ? 'Added' : 'Weight'}
+            allowDecimal
+            suffix={weightUnit.label}
+            onValueChange={(text) => onChange((current) => ({ ...current, weight: text }))}
+            testID={`${testPrefix}-weight`}
+        />
     );
     return (
         <View>
-            {label != null ? <Text variant="labelLarge" style={[styles.setLabel, { color: theme.colors.primary }]}>{label}</Text> : null}
+            {label != null ? (
+                <View style={styles.setHeader}>
+                    <Text variant="labelLarge" style={[styles.flex, { color: theme.colors.primary }]}>{label}</Text>
+                    {onRemove != null ? (
+                        <IconButton icon={AppIcons.close} size={18} iconColor={theme.colors.onSurfaceVariant} onPress={onRemove} accessibilityLabel={`Remove ${label.toLowerCase()}`} style={styles.removeButton} testID={`${testPrefix}-remove`} />
+                    ) : null}
+                </View>
+            ) : null}
             <View style={styles.fieldRow}>
                 {metric === ExerciseMetric.TIME ? (
                     <>
@@ -308,8 +407,12 @@ const styles = StyleSheet.create({
     unitLabel: { marginBottom: 4 },
     spacer4: { height: 4 },
     divider: { marginVertical: 8 },
+    muscles: { gap: 8 },
     setSpacing: { marginBottom: 8 },
-    setLabel: { marginBottom: 4 },
+    setHeader: { flexDirection: 'row', alignItems: 'center', minHeight: 28, marginBottom: 4 },
+    removeButton: { margin: 0, width: 28, height: 28 },
+    warmupRow: { marginTop: 12 },
+    warmupActions: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', columnGap: 8, marginTop: 8 },
     fieldRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
     secondRow: { marginTop: 8 },
     noteButton: { width: NOTE_BUTTON_WIDTH, margin: 0 },

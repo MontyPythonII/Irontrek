@@ -17,6 +17,8 @@ export interface PostWorkoutSetInput
     readonly note : string;
     readonly performedValue : number | null;
     readonly performedWeight : number | null;
+    // A warm-up stays a warm-up next time, whatever was done in it.
+    readonly warmup? : boolean;
 }
 
 export function build(metric : ExerciseMetric, sets : readonly PostWorkoutSetInput[], toDistanceUnit : DistanceUnit, toWeightUnit : WeightUnit) : ExerciseSet[]
@@ -28,14 +30,18 @@ export function build(metric : ExerciseMetric, sets : readonly PostWorkoutSetInp
             ? UnitConversion.convertDistance(input.defaultValue, input.defaultDistanceUnit, toDistanceUnit)
             : input.defaultValue;
         const convertedDefaultWeight = UnitConversion.convertWeight(input.defaultWeight, input.defaultWeightUnit, toWeightUnit);
+        const warmup = input.warmup ?? false;
         if (input.skipped)
         {
-            return new ExerciseSet(convertedDefaultValue, convertedDefaultWeight, input.note);
+            return new ExerciseSet(convertedDefaultValue, convertedDefaultWeight, input.note, false, null, warmup);
         }
         return new ExerciseSet(
             input.performedValue ?? convertedDefaultValue,
             UnitConversion.snapWeightToHalf(input.performedWeight ?? convertedDefaultWeight),
-            input.note
+            input.note,
+            false,
+            null,
+            warmup
         );
     });
 }

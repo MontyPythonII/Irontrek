@@ -3,7 +3,10 @@ import { FlatList, StyleSheet, View } from 'react-native';
 import { Button, Checkbox, RadioButton, Text, TextInput, TouchableRipple } from 'react-native-paper';
 import * as Formatters from '../../domain/logic/Formatters';
 import { Exercise } from '../../domain/model/Exercise';
+import { MuscleGroup } from '../../domain/model/MuscleGroup';
 import { BottomSheet } from '../components/BottomSheet';
+import { MuscleFilterBar } from '../components/MuscleFilterBar';
+import { activeFilter, groupsInUse } from '../exercises/ExerciseListViewModel';
 import { useAppTheme } from '../theme/AppTheme';
 import { AppIcons } from '../theme/Icons';
 
@@ -32,20 +35,26 @@ export function pickerRowCaption(exercise : Exercise, disabled : boolean, movabl
     return movable ? MOVES_HERE_LABEL : Formatters.setsSummary(exercise);
 }
 
+// The rows the picker lists: exercises whose name holds the search text, narrowed to one muscle group when a filter is on.
+export function pickerMatches(exercises : readonly Exercise[], query : string, group : MuscleGroup | null) : Exercise[]
+{
+    const trimmed = query.trim().toLowerCase();
+    return exercises.filter((exercise) => (group == null || exercise.muscleGroups.includes(group)) && (trimmed.length === 0 || exercise.name.toLowerCase().includes(trimmed)));
+}
+
 /*
  * ExercisePickerSheet
- * Bottom sheet for choosing exercises from the library. Multi-select adds several slots at once; single-select adds one option to an existing slot. An exercise appears once in a routine, so the ones that cannot be picked are disabled with the reason, and the ones a pick would move from another slot say so.
+ * Bottom sheet for choosing exercises from the library, by name or by muscle group. Multi-select adds several slots at once; single-select adds one option to an existing slot. An exercise appears once in a routine, so the ones that cannot be picked are disabled with the reason, and the ones a pick would move from another slot say so. Changing the search or the filter keeps what is already ticked.
  */
 export function ExercisePickerSheet({ title, exercises, disabledIds, disabledLabel = 'Already in this routine', movableIds, multiSelect, onDismiss, onConfirm, onCreateNew } : ExercisePickerSheetProps) : React.JSX.Element
 {
     const theme = useAppTheme();
     const [query, setQuery] = useState<string>('');
+    const [muscle, setMuscle] = useState<MuscleGroup | null>(null);
     const [selected, setSelected] = useState<number[]>([]);
-    const filtered = useMemo(() =>
-    {
-        const trimmed = query.trim().toLowerCase();
-        return trimmed.length === 0 ? exercises : exercises.filter((exercise) => exercise.name.toLowerCase().includes(trimmed));
-    }, [exercises, query]);
+    const muscleGroups = useMemo(() => groupsInUse(exercises), [exercises]);
+    const muscleFilter = activeFilter(muscle, muscleGroups);
+    const filtered = useMemo(() => pickerMatches(exercises, query, muscleFilter), [exercises, query, muscleFilter]);
 
     const toggle = (id : number) : void =>
     {
@@ -70,8 +79,11 @@ export function ExercisePickerSheet({ title, exercises, disabledIds, disabledLab
                     style={styles.search}
                     testID="pickerSearch"
                 />
+                <MuscleFilterBar groups={muscleGroups} selected={muscleFilter} onSelect={setMuscle} testIDPrefix="pickerMuscle" style={styles.filterBar} />
                 {exercises.length === 0 ? (
                     <Text variant="bodyMedium" style={[styles.emptyText, { color: theme.colors.onSurfaceVariant }]}>No exercises in your library yet.</Text>
+                ) : filtered.length === 0 ? (
+                    <Text variant="bodyMedium" style={[styles.emptyText, { color: theme.colors.onSurfaceVariant }]} testID="pickerNoMatches">No exercises match.</Text>
                 ) : (
                     <FlatList
                         style={styles.list}
@@ -120,6 +132,7 @@ const styles = StyleSheet.create({
     // The content and its list may shrink, so on a short screen or above the keyboard the list gives up height and the action row stays in view.
     content: { paddingHorizontal: 20, paddingBottom: 24, flexShrink: 1 },
     search: { marginTop: 12, marginBottom: 8 },
+    filterBar: { marginBottom: 8 },
     emptyText: { paddingVertical: 24 },
     list: { maxHeight: 420, flexShrink: 1 },
     option: { flexDirection: 'row', alignItems: 'center', paddingVertical: 6 },

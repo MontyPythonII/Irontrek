@@ -35,6 +35,8 @@ export const AppIcons = {
     home: 'mi:home',
     homeOutline: 'home-outline',
     insights: 'mi:insights',
+    link: 'mi:link',
+    linkOff: 'mi:link-off',
     more: 'mi:more-vert',
     note: 'note-text',
     noteOutline: 'note-outline',

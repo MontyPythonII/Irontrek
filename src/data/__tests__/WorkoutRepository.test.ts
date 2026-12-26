@@ -2,6 +2,7 @@ import * as Formatters from '../../domain/logic/Formatters';
 import { isUpToDate } from '../../domain/logic/ScheduleSync';
 import { Exercise, ExerciseSet, RepRange } from '../../domain/model/Exercise';
 import { LocalDate } from '../../domain/model/LocalDate';
+import { MuscleGroup } from '../../domain/model/MuscleGroup';
 import { Routine, RoutineSlot } from '../../domain/model/Routine';
 import { Schedule } from '../../domain/model/Schedule';
 import { ProgressEntry } from '../../domain/model/Tracking';
@@ -548,6 +549,196 @@ describe('Data layer audit fixes', () =>
     });
 });
 
+describe('Warm-ups, bodyweight, muscle groups and supersets in storage', () =>
+{
+    const warm = (reps : number, weight : number) : ExerciseSet => new ExerciseSet(reps, weight, '', false, null, true);
+
+    async function saveTagged(name : string, ...muscleGroups : MuscleGroup[]) : Promise<Exercise>
+    {
+        const exercise = Exercise.uniform({ name, sets: 3, value: 8, weight: 100, muscleGroups });
+        return exercise.copy({ id: await env.repository.saveExercise(exercise) });
+    }
+
+    function logged(exerciseId : number, sets : ExerciseSet[], date : LocalDate = today, completedAt : number = 1000) : ProgressEntry
+    {
+        return progress(exerciseId, completedAt, sets, WeightUnit.LBS, date);
+    }
+
+    it('stores an exercise\'s warm-up sets, bodyweight flag and muscle groups', async () =>
+    {
+        const squat = new Exercise({ name: 'Squat', barExercise: true, muscleGroups: [MuscleGroup.QUADS, MuscleGroup.GLUTES], sets: [warm(5, 95), warm(3, 135), new ExerciseSet(5, 185), new ExerciseSet(5, 185)] });
+        const dips = Exercise.uniform({ name: 'Dips', sets: 3, value: 8, weight: 25, bodyweight: true, muscleGroups: [MuscleGroup.CHEST] });
+        const squatId = await env.repository.saveExercise(squat);
+        const dipsId = await env.repository.saveExercise(dips);
+        const storedSquat = (await env.repository.getExercise(squatId)) as Exercise;
+        expect(storedSquat.sets).toEqual(squat.sets);
+        expect([storedSquat.setCount, storedSquat.warmupCount, storedSquat.bodyweight]).toEqual([2, 2, false]);
+        expect(storedSquat.muscleGroups).toEqual([MuscleGroup.GLUTES, MuscleGroup.QUADS]);
+        const storedDips = (await env.repository.getExercise(dipsId)) as Exercise;
+        expect([storedDips.bodyweight, storedDips.muscleGroups]).toEqual([true, [MuscleGroup.CHEST]]);
+        expect(await env.executor.all('SELECT bodyweight, muscleGroups FROM exercises ORDER BY id')).toEqual([{ bodyweight: 0, muscleGroups: 'glutes,quads' }, { bodyweight: 1, muscleGroups: 'chest' }]);
+        // Editing takes the tags and the warm-ups away again.
+        await env.repository.saveExercise(storedSquat.copy({ muscleGroups: [], sets: storedSquat.workingSets }));
+        const edited = (await env.repository.getExercise(squatId)) as Exercise;
+        expect([edited.muscleGroups, edited.warmupCount]).toEqual([[], 0]);
+    });
+
+    it('stores which slots of a routine are linked', async () =>
+    {
+        const [squat, curl, raise, lunge] = [await saveExercise('Squat'), await saveExercise('Curl'), await saveExercise('Raise'), await saveExercise('Lunge')];
+        const id = await env.repository.saveRoutine(new Routine({
+            name: 'Legs',
+            slots: [RoutineSlot.single(squat), new RoutineSlot([curl, lunge], 1, 1), new RoutineSlot([raise], 0, 1)]
+        }));
+        const stored = (await env.repository.getRoutine(id)) as Routine;
+        expect(stored.groups).toEqual([0, 1, 1]);
+        expect(stored.blockOf(1)).toEqual([1, 2]);
+        expect(stored.slots[1].primary.name).toBe('Lunge');
+        // Every option of a slot carries the slot's group.
+        expect(await env.executor.all('SELECT slotOrder, supersetGroup FROM routine_exercises WHERE routineId = ? ORDER BY slotOrder, altOrder', [id])).toEqual([
+            { slotOrder: 0, supersetGroup: 0 },
+            { slotOrder: 1, supersetGroup: 1 },
+            { slotOrder: 1, supersetGroup: 1 },
+            { slotOrder: 2, supersetGroup: 1 }
+        ]);
+        await env.repository.saveRoutine(stored.copy({ slots: stored.slots.map((slot) => slot.copy({ group: 0 })) }));
+        expect(((await env.repository.getRoutine(id)) as Routine).hasSupersets).toBe(false);
+    });
+
+    it('ends a superset when the exercise in the middle of it is deleted', async () =>
+    {
+        const [curl, raise] = [await saveExercise('Curl'), await saveExercise('Raise')];
+        const id = await env.repository.saveRoutine(new Routine({ name: 'Legs', slots: [new RoutineSlot([curl], 0, 1), new RoutineSlot([raise], 0, 1)] }));
+        await env.repository.deleteExercise(raise.id);
+        const stored = (await env.repository.getRoutine(id)) as Routine;
+        expect(stored.slots.map((slot) => slot.primary.name)).toEqual(['Curl']);
+        expect(stored.hasSupersets).toBe(false);
+    });
+
+    it('keeps "same values for all sets" on while only the warm-ups differ from the working sets', async () =>
+    {
+        const bench = await saveExercise('Bench');
+        await env.repository.updateExerciseDefaults(bench.id, [warm(5, 45), warm(3, 75), new ExerciseSet(8, 105), new ExerciseSet(8, 105)], WeightUnit.LBS, DistanceUnit.METERS);
+        let stored = (await env.repository.getExercise(bench.id)) as Exercise;
+        expect(stored.uniformSets).toBe(true);
+        expect(stored.sets.map((set) => set.warmup)).toEqual([true, true, false, false]);
+        await env.repository.updateExerciseDefaults(bench.id, [warm(5, 45), new ExerciseSet(8, 105), new ExerciseSet(6, 105)], WeightUnit.LBS, DistanceUnit.METERS);
+        stored = (await env.repository.getExercise(bench.id)) as Exercise;
+        expect(stored.uniformSets).toBe(false);
+    });
+
+    it('leaves warm-ups as they are when the working sets are reset to the first one', async () =>
+    {
+        const bench = await saveExercise('Bench');
+        await env.repository.updateExerciseDefaults(bench.id, [warm(5, 45), new ExerciseSet(8, 105), new ExerciseSet(6, 95)], WeightUnit.LBS, DistanceUnit.METERS);
+        await env.repository.resetExerciseDefaults();
+        const stored = (await env.repository.getExercise(bench.id)) as Exercise;
+        expect(stored.uniformSets).toBe(true);
+        expect(stored.sets).toEqual([warm(5, 45), new ExerciseSet(8, 105), new ExerciseSet(8, 105)]);
+    });
+
+    it('logs a warm-up set as one and keeps it out of the progress grid', async () =>
+    {
+        const bench = await saveExercise('Bench');
+        await env.repository.recordProgress(logged(bench.id, [warm(5, 300).copy({ completedAt: 500 }), new ExerciseSet(8, 100, '', false, 800)]));
+        const [entry] = await env.repository.getProgressForDate(today);
+        expect(entry.sets.map((set) => [set.warmup, set.completedAt])).toEqual([[true, 500], [false, 800]]);
+        // The sparkline shows the best working weight, not the heavier warm-up.
+        const sparklines = await firstValue(env.repository.observeSparklines());
+        expect(sparklines.get(bench.id)?.map((point) => point.maxWeight)).toEqual([100]);
+    });
+
+    it('counts the working sets each tagged exercise got on each day', async () =>
+    {
+        const bench = await saveTagged('Bench', MuscleGroup.CHEST, MuscleGroup.TRICEPS);
+        const squat = await saveTagged('Squat', MuscleGroup.QUADS);
+        const untagged = await saveExercise('Mystery');
+        const done = new ExerciseSet(8, 100);
+        await env.repository.recordProgress(logged(bench.id, [warm(5, 45), done, done, new ExerciseSet(8, 100, '', true)]));
+        await env.repository.recordProgress(logged(squat.id, [done, done, done], today.minusDays(1)));
+        await env.repository.recordProgress(logged(squat.id, [done], today.minusDays(9)));
+        await env.repository.recordProgress(logged(untagged.id, [done, done]));
+        const counts = await firstValue(env.repository.observeMuscleSetCounts(today.minusDays(7), today));
+        const rows = counts.map((count) => [count.date.toString(), count.groups.map((group) => group.storageKey), count.sets]).sort();
+        expect(rows).toEqual([
+            ['2026-10-03', ['quads'], 3],
+            ['2026-10-04', ['chest', 'triceps'], 2]
+        ]);
+    });
+
+    it('counts two sessions of one exercise on a day together, and follows a change of tags', async () =>
+    {
+        const bench = await saveTagged('Bench', MuscleGroup.CHEST);
+        const done = new ExerciseSet(8, 100);
+        await env.repository.recordProgress(logged(bench.id, [done, done], today, 1000));
+        await env.repository.recordProgress(logged(bench.id, [done], today, 2000));
+        const seen : [string[], number][][] = [];
+        const unsubscribe = env.repository.observeMuscleSetCounts(today, today).subscribe((counts) => seen.push(counts.map((count) => [count.groups.map((group) => group.storageKey), count.sets])));
+        await flush();
+        await env.repository.saveExercise(bench.copy({ muscleGroups: [MuscleGroup.SHOULDERS] }));
+        await flush();
+        unsubscribe();
+        expect(seen).toEqual([[[['chest'], 3]], [[['shoulders'], 3]]]);
+    });
+
+    it('lists when the other exercises\' sets were done on the days an exercise was trained', async () =>
+    {
+        const [curl, raise, squat] = [await saveExercise('Curl'), await saveExercise('Raise'), await saveExercise('Squat')];
+        const at = (seconds : number) : ExerciseSet => new ExerciseSet(8, 100, '', false, seconds * 1000);
+        await env.repository.recordProgress(logged(curl.id, [at(0), at(200)]));
+        await env.repository.recordProgress(logged(raise.id, [at(120), at(330), new ExerciseSet(8, 100, '', true), new ExerciseSet(8, 100)]));
+        // Another day's sets are not this day's neighbours, and a day the exercise was not trained is left out.
+        await env.repository.recordProgress(logged(squat.id, [at(50)], today.minusDays(1)));
+        await env.repository.recordProgress(logged(curl.id, [at(900)], today.minusDays(3)));
+        const neighbours = await firstValue(env.repository.observeNeighbourSetTimes(curl.id));
+        expect([...neighbours.keys()].sort()).toEqual(['2026-10-04']);
+        expect([...(neighbours.get('2026-10-04') ?? [])].sort((a, b) => a - b)).toEqual([120_000, 330_000]);
+        expect((await firstValue(env.repository.observeNeighbourSetTimes(squat.id))).size).toBe(0);
+    });
+
+    it('moves the end of a finished workout, with its length', async () =>
+    {
+        const routine = await saveRoutine('Push', [await saveExercise('Bench')]);
+        const startedAt = env.clock.now();
+        env.clock.advance(4 * 3_600_000);
+        await env.repository.recordCompletion(today, null, routine.id, 'Push', CompletionStatus.COMPLETED, { startedAt, durationSeconds: 14_400 });
+        const [late] = await env.repository.getCompletionsForDate(today);
+        const seen : (number | null)[][] = [];
+        const unsubscribe = env.repository.observeCompletions().subscribe((completions) => seen.push(completions.map((completion) => completion.durationSeconds)));
+        await flush();
+        await env.repository.updateCompletionEnd(late.id, startedAt + 3_000_000, 3000);
+        await flush();
+        unsubscribe();
+        const [moved] = await env.repository.getCompletionsForDate(today);
+        expect([moved.startedAt, moved.completedAt, moved.durationSeconds, moved.status]).toEqual([startedAt, startedAt + 3_000_000, 3000, CompletionStatus.COMPLETED]);
+        expect(seen).toEqual([[14_400], [3000]]);
+    });
+
+    it('stamps a workout that was marked done late with the time it really ended', async () =>
+    {
+        const routine = await saveRoutine('Push', [await saveExercise('Bench')]);
+        const startedAt = env.clock.now();
+        env.clock.advance(5 * 3_600_000);
+        await env.repository.recordCompletion(today, null, routine.id, 'Push', CompletionStatus.COMPLETED, { startedAt, durationSeconds: 2400 }, startedAt + 2_700_000);
+        const [completion] = await env.repository.getCompletionsForDate(today);
+        expect([completion.completedAt, completion.durationSeconds]).toEqual([startedAt + 2_700_000, 2400]);
+    });
+
+    it('seeds the sample plan with each building block once', async () =>
+    {
+        await SampleData.seed(env.repository, true, today);
+        const exercises = await env.repository.getAllExercises();
+        expect(exercises.every((exercise) => exercise.muscleGroups.length > 0)).toBe(true);
+        expect(exercises.filter((exercise) => exercise.bodyweight).map((exercise) => exercise.name)).toEqual(['Hanging Leg Raises', 'Pull-ups']);
+        expect(exercises.filter((exercise) => exercise.warmupCount > 0).map((exercise) => [exercise.name, exercise.warmupCount, exercise.setCount, exercise.uniformSets])).toEqual([['Barbell Back Squat', 2, 4, true]]);
+        const routines = await env.repository.getAllRoutines();
+        expect(routines.filter((routine) => routine.hasSupersets).map((routine) => routine.name)).toEqual(['Leg Day']);
+        const legDay = routines.find((routine) => routine.name === 'Leg Day') as Routine;
+        expect(legDay.groups).toEqual([0, 0, 0, 1, 1]);
+        expect(legDay.blockOf(4).map((index) => legDay.slots[index].primary.name)).toEqual(['Leg Curl', 'Standing Calf Raises']);
+    });
+});
+
 describe('Backup and startup', () =>
 {
     it('round-trips the whole database through a backup file', async () =>
@@ -586,6 +777,33 @@ describe('Backup and startup', () =>
         const restoredCompletions = await env.repository.getAllCompletions();
         expect(restoredCompletions[0].routineId).toBe(restoredPush.id);
         expect(restoredCompletions[0].status).toBe(CompletionStatus.PARTIAL);
+    });
+
+    it('restores supersets, warm-ups, bodyweight exercises and muscle groups from a backup file', async () =>
+    {
+        await SampleData.seed(env.repository, true, today);
+        const squat = (await env.repository.getAllExercises()).find((exercise) => exercise.name === 'Barbell Back Squat') as Exercise;
+        await env.repository.recordProgress(progress(squat.id, 5000, [new ExerciseSet(5, 95, '', false, 4000, true), new ExerciseSet(6, 185, '', false, 4500)]));
+        const text = BackupCodec.encode({
+            exportedAt: 42,
+            exercises: await env.repository.getAllExercises(),
+            routines: await env.repository.getAllRoutines(),
+            schedules: await env.repository.getAllSchedules(),
+            completions: await env.repository.getAllCompletions(),
+            progress: await env.repository.getAllProgress()
+        });
+        await env.repository.deleteEverything();
+        const data = BackupCodec.decode(text, today);
+        await env.repository.restoreEverything(data.exercises, data.routines, data.schedules, data.completions, data.progress);
+        const restored = await env.repository.getAllExercises();
+        const restoredSquat = restored.find((exercise) => exercise.name === 'Barbell Back Squat') as Exercise;
+        expect(restoredSquat.sets.map((set) => [set.value, set.weight, set.warmup])).toEqual([[5, 95, true], [3, 135, true], [6, 185, false], [6, 185, false], [6, 185, false], [6, 185, false]]);
+        expect(restoredSquat.muscleGroups).toEqual([MuscleGroup.GLUTES, MuscleGroup.QUADS]);
+        expect(restored.filter((exercise) => exercise.bodyweight).map((exercise) => exercise.name)).toEqual(['Hanging Leg Raises', 'Pull-ups']);
+        const legDay = (await env.repository.getAllRoutines()).find((routine) => routine.name === 'Leg Day') as Routine;
+        expect(legDay.groups).toEqual([0, 0, 0, 1, 1]);
+        const [entry] = await env.repository.getAllProgress();
+        expect(entry.sets.map((set) => [set.warmup, set.completedAt])).toEqual([[true, 4000], [false, 4500]]);
     });
 
     it('carries rep ranges through a backup file', async () =>
@@ -671,10 +889,12 @@ describe('Backup and startup', () =>
 
 describe('Schema migration', () =>
 {
-    // Schema version 1 as Room created it: today's tables without the columns later migrations added. Every added column is nullable, which is what tells the set-level completedAt apart from the NOT NULL ones version 1 already had.
+    // Schema version 1 as Room created it: today's tables without the columns later migrations added. The columns added up to version 4 are nullable, which is what tells the set-level completedAt apart from the NOT NULL ones version 1 already had; the ones version 5 added carry a default instead.
     function versionOneStatement(statement : string) : string
     {
-        return statement.replace(/, `(repRangeMin|repRangeMax|syncId|syncBase|startedAt|durationSeconds|completedAt)` [A-Z]+\b(?! NOT NULL)/g, '');
+        return statement
+            .replace(/, `(repRangeMin|repRangeMax|syncId|syncBase|startedAt|durationSeconds|completedAt)` [A-Z]+\b(?! NOT NULL)/g, '')
+            .replace(/, `(bodyweight|muscleGroups|warmup|supersetGroup)` [A-Z]+ NOT NULL DEFAULT (0|'')/g, '');
     }
 
     async function createVersionOneDatabase(executor : NodeSqlExecutor) : Promise<void>
@@ -761,6 +981,39 @@ describe('Schema migration', () =>
             expect((await repository.getCompletionsForDate(today)).map((completion) => completion.durationSeconds)).toEqual([90]);
             const newEntry = (await repository.getProgressForDate(today))[0];
             expect([newEntry.startedAt, newEntry.durationSeconds, newEntry.sets[0].completedAt]).toEqual([1500, 60, 2000]);
+        }
+        finally
+        {
+            executor.close();
+        }
+    });
+
+    it('reads rows from before version 5 as working sets, loaded exercises and unlinked slots, and can use all of them afterwards', async () =>
+    {
+        const executor = new NodeSqlExecutor();
+        try
+        {
+            await createVersionOneDatabase(executor);
+            await executor.run('INSERT INTO routine_exercises (routineId, exerciseId, slotOrder, altOrder, preferred) VALUES (1, 1, 0, 0, 1)');
+            await executor.run('INSERT INTO routine_exercises (routineId, exerciseId, slotOrder, altOrder, preferred) VALUES (1, 2, 1, 0, 1)');
+            await executor.run('INSERT INTO exercise_sets (exerciseId, setNumber, value, weight, note) VALUES (2, 0, 3, 315, ?)', ['']);
+            await executor.run('INSERT INTO exercise_progress (exerciseId, routineId, scheduleId, dateKey, completedAt, metric, weightUnit, distanceUnit) VALUES (1, 1, NULL, ?, ?, ?, ?, ?)', ['2026-10-03', 400, 'reps', 'lbs', 'm']);
+            await executor.run('INSERT INTO progress_sets (progressId, setNumber, value, weight, skipped) VALUES (1, 0, 5, 225, 0)');
+            const repository = new WorkoutRepository(await AppDatabase.open(executor));
+            const squat = (await repository.getAllExercises()).find((exercise) => exercise.name === 'Squat') as Exercise;
+            expect([squat.bodyweight, squat.muscleGroups, squat.warmupCount, squat.sets[0].warmup]).toEqual([false, [], 0, false]);
+            const legs = (await repository.getAllRoutines())[0];
+            expect(legs.groups).toEqual([0, 0]);
+            expect((await repository.getAllProgress())[0].sets[0].warmup).toBe(false);
+            expect(await firstValue(repository.observeMuscleSetCounts(LocalDate.of(2026, 10, 1), today))).toEqual([]);
+
+            await repository.saveExercise(squat.copy({ muscleGroups: [MuscleGroup.QUADS], sets: [new ExerciseSet(5, 135, '', false, null, true), ...squat.sets] }));
+            await repository.saveRoutine(legs.copy({ slots: legs.slots.map((slot) => slot.copy({ group: 1 })) }));
+            const upgraded = (await repository.getExercise(squat.id)) as Exercise;
+            expect([upgraded.warmupCount, upgraded.setCount, upgraded.muscleGroups]).toEqual([1, 1, [MuscleGroup.QUADS]]);
+            expect(((await repository.getRoutine(legs.id)) as Routine).groups).toEqual([1, 1]);
+            // The set logged before the upgrade now counts toward the muscle group the exercise was tagged with.
+            expect((await firstValue(repository.observeMuscleSetCounts(LocalDate.of(2026, 10, 1), today))).map((count) => count.sets)).toEqual([1]);
         }
         finally
         {

@@ -5,18 +5,24 @@ import { roundToInt } from './NumberFormat';
 import * as UnitConversion from './UnitConversion';
 
 /*
- * Pure statistics over logged sessions. Every aggregate ignores skipped sets so placeholder values never inflate records, and entries logged in other units are normalised before comparison.
+ * Pure statistics over logged sessions. Every aggregate ignores skipped sets so placeholder values never inflate records, and warm-up sets so they neither pad the set count nor drag the averages down. Entries logged in other units are normalised before comparison.
  */
+
+// Sessions with at least one working set, which are the only ones a chart has a point for. A session where only the warm-ups were done has nothing to plot.
+export function withWork(entries : readonly ProgressEntry[]) : ProgressEntry[]
+{
+    return entries.filter((entry) => entry.workingSets.length > 0);
+}
 
 export function maxWeight(entry : ProgressEntry) : number
 {
-    const performed = entry.performedSets;
+    const performed = entry.workingSets;
     return performed.length === 0 ? 0 : Math.max(...performed.map((set) => set.weight));
 }
 
 export function averageWeight(entry : ProgressEntry) : number
 {
-    const performed = entry.performedSets;
+    const performed = entry.workingSets;
     if (performed.length === 0)
     {
         return 0;
@@ -26,13 +32,13 @@ export function averageWeight(entry : ProgressEntry) : number
 
 export function maxValue(entry : ProgressEntry) : number
 {
-    const performed = entry.performedSets;
+    const performed = entry.workingSets;
     return performed.length === 0 ? 0 : Math.max(...performed.map((set) => set.value));
 }
 
 export function totalValue(entry : ProgressEntry) : number
 {
-    return entry.performedSets.reduce((sum, set) => sum + set.value, 0);
+    return entry.workingSets.reduce((sum, set) => sum + set.value, 0);
 }
 
 export function totalVolume(entry : ProgressEntry) : number
@@ -41,12 +47,12 @@ export function totalVolume(entry : ProgressEntry) : number
     {
         return 0;
     }
-    return entry.performedSets.reduce((sum, set) => sum + set.value * set.weight, 0);
+    return entry.workingSets.reduce((sum, set) => sum + set.value * set.weight, 0);
 }
 
 export function performedSetCount(entry : ProgressEntry) : number
 {
-    return entry.performedSets.length;
+    return entry.workingSets.length;
 }
 
 // Epley estimate: weight × (1 + reps / 30). A single rep is the lift itself.
@@ -70,13 +76,13 @@ export function bestOneRepMax(entry : ProgressEntry) : number
     {
         return 0;
     }
-    const performed = entry.performedSets;
+    const performed = entry.workingSets;
     return performed.length === 0 ? 0 : Math.max(...performed.map(epleyOneRepMax));
 }
 
 export function hasWeightData(entries : readonly ProgressEntry[]) : boolean
 {
-    return entries.some((entry) => entry.performedSets.some((set) => set.weight > 0));
+    return entries.some((entry) => entry.workingSets.some((set) => set.weight > 0));
 }
 
 // Rewrites every entry into the target units so sessions logged before a unit change still line up on one axis.

@@ -63,8 +63,8 @@ export function stampFor(previous : number | null, others : readonly (number | n
     return movedOn ? previous : now;
 }
 
-// Seconds rested before each set, lined up with the sets given; null where it cannot be known (the first set performed, skipped sets, and sets logged without a time). Rest runs from the previous set being marked done to this one being marked done. A timed set's own length is taken out, since its clock says how long the work took. For reps and distance the app only sees the two taps, so the figure includes doing the set.
-export function restsBefore(metric : ExerciseMetric, sets : readonly ExerciseSet[]) : (number | null)[]
+// Seconds rested before each set, lined up with the sets given; null where it cannot be known (the first set performed, skipped sets, and sets logged without a time). Rest runs from the previous set being marked done to this one being marked done. A timed set's own length is taken out, since its clock says how long the work took. For reps and distance the app only sees the two taps, so the figure includes doing the set. neighbourTimes are the times sets of other exercises were marked done in the same workout: in a superset the set before this one belongs to another exercise, and the rest runs from that one, not from this exercise's own previous set.
+export function restsBefore(metric : ExerciseMetric, sets : readonly ExerciseSet[], neighbourTimes : readonly number[] = []) : (number | null)[]
 {
     const rests : (number | null)[] = sets.map(() => null);
     // Ordered by when they were done, not by their position: sets can be ticked off out of order.
@@ -75,18 +75,57 @@ export function restsBefore(metric : ExerciseMetric, sets : readonly ExerciseSet
     for (let position = 1; position < stamped.length; position++)
     {
         const current = stamped[position];
-        const gapSeconds = ((current.set.completedAt as number) - (stamped[position - 1].set.completedAt as number)) / MILLIS_PER_SECOND;
+        const doneAt = current.set.completedAt as number;
+        const previous = stamped[position - 1].set.completedAt as number;
+        const restFrom = Math.max(previous, ...neighbourTimes.filter((time) => time > previous && time < doneAt));
         const workSeconds = metric === ExerciseMetric.TIME ? current.set.value : 0;
-        rests[current.index] = Math.max(Math.round(gapSeconds - workSeconds), 0);
+        rests[current.index] = Math.max(Math.round((doneAt - restFrom) / MILLIS_PER_SECOND - workSeconds), 0);
     }
     return rests;
 }
 
 // Mean rest between sets in whole seconds, or null when fewer than two sets carry a time.
-export function averageRest(metric : ExerciseMetric, sets : readonly ExerciseSet[]) : number | null
+export function averageRest(metric : ExerciseMetric, sets : readonly ExerciseSet[], neighbourTimes : readonly number[] = []) : number | null
 {
-    const known = restsBefore(metric, sets).filter((rest) : rest is number => rest != null);
+    const known = restsBefore(metric, sets, neighbourTimes).filter((rest) : rest is number => rest != null);
     return known.length === 0 ? null : Math.round(known.reduce((sum, rest) => sum + rest, 0) / known.length);
+}
+
+/*
+ * MovedEnd
+ * A finished workout's end after it was corrected, with the length that goes with it.
+ */
+export interface MovedEnd
+{
+    readonly completedAt : number;
+    readonly durationSeconds : number;
+}
+
+// Where a finished workout's end lands when it is set to a time of day, and how long the workout then ran. The time is taken on the day the workout started. One earlier than the start can only mean the next day, which is accepted only up to the end already recorded, so a slip of the finger cannot turn an evening workout into one that ran all night. Moving the end earlier keeps the length and trims it to fit between start and end: time away from the workout was never on the clock, so what is cut off is taken from that first. Moving it later adds the difference. Null when the workout was not timed, or the time is before its start or still in the future.
+export function movedEnd(startedAt : number | null, durationSeconds : number | null, completedAt : number, hour : number, minute : number, now : number) : MovedEnd | null
+{
+    if (startedAt == null || durationSeconds == null)
+    {
+        return null;
+    }
+    const end = new Date(startedAt);
+    end.setHours(hour, minute, 0, 0);
+    if (end.getTime() < startedAt)
+    {
+        end.setDate(end.getDate() + 1);
+        if (end.getTime() > completedAt)
+        {
+            return null;
+        }
+    }
+    const chosen = end.getTime();
+    if (chosen > now)
+    {
+        return null;
+    }
+    const span = Math.floor((chosen - startedAt) / MILLIS_PER_SECOND);
+    const length = chosen < completedAt ? durationSeconds : durationSeconds + Math.round((chosen - completedAt) / MILLIS_PER_SECOND);
+    return { completedAt: chosen, durationSeconds: Math.max(Math.min(length, span), 0) };
 }
 
 // When the exercise counts as completed. Completing it again after it was reopened keeps the first time unless a set was done since, so fixing a typo an hour later does not move the exercise in the day's history.

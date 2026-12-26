@@ -3,6 +3,7 @@ import { isFirstUpdate } from '../../domain/logic/SyncIdAlignment';
 import * as UnitConversion from '../../domain/logic/UnitConversion';
 import { Exercise, ExerciseSet } from '../../domain/model/Exercise';
 import { LocalDate } from '../../domain/model/LocalDate';
+import { MuscleGroup } from '../../domain/model/MuscleGroup';
 import { Routine, RoutineSlot } from '../../domain/model/Routine';
 import { Schedule } from '../../domain/model/Schedule';
 import { ProgressEntry, ProgressSummary, ScheduleHistory, SparklinePoint, UNTIMED, WorkoutCompletion, WorkoutTimes } from '../../domain/model/Tracking';
@@ -85,9 +86,29 @@ function importKey(exercise : Exercise) : string
     return exercise.syncId.length > 0 ? exercise.syncId : `content:${JSON.stringify(exercise)}`;
 }
 
+// "Same values for all sets" is about the working sets: warm-ups lead up to them and are expected to differ.
 function sameValues(sets : readonly ExerciseSet[]) : boolean
 {
-    return sets.every((set) => set.value === sets[0].value && set.weight === sets[0].weight);
+    const working = sets.filter((set) => !set.warmup);
+    return working.every((set) => set.value === working[0].value && set.weight === working[0].weight);
+}
+
+/*
+ * MuscleSetCount
+ * How many working sets of one exercise were performed on one day, with the muscle groups the exercise is tagged with now.
+ */
+export interface MuscleSetCount
+{
+    readonly date : LocalDate;
+    readonly groups : readonly MuscleGroup[];
+    readonly sets : number;
+}
+
+interface MuscleSetRow
+{
+    dateKey : string;
+    muscleGroups : string;
+    sets : number;
 }
 
 interface SparklineRow
@@ -198,21 +219,21 @@ export class WorkoutRepository
         await this.db.write(['exercises'], (sql) => sql.run('UPDATE exercises SET restSeconds = ? WHERE id = ?', [Math.max(restSeconds, 0), exerciseId]));
     }
 
-    // Collapses every exercise back to uniform sets using its first set's values.
+    // Collapses every exercise's working sets back to the first one's values. Warm-ups are part of how the exercise is set up, not of how the last workout went, so they stay as they are.
     async resetExerciseDefaults() : Promise<void>
     {
         await this.db.write(EXERCISE_TABLES, async (sql) =>
         {
             for (const exercise of await this.loadExercises(sql, '1', [], BY_NAME))
             {
-                const first = exercise.sets[0];
+                const first = exercise.workingSets[0];
                 if (first == null)
                 {
                     continue;
                 }
                 await sql.run('DELETE FROM exercise_sets WHERE exerciseId = ?', [exercise.id]);
-                const uniform = exercise.sets.map(() => new ExerciseSet(first.value, first.weight, first.note));
-                await this.insertExerciseSets(sql, exercise.id, uniform);
+                const collapsed = exercise.sets.map((set) => (set.warmup ? set : new ExerciseSet(first.value, first.weight, first.note)));
+                await this.insertExerciseSets(sql, exercise.id, collapsed);
                 await sql.run('UPDATE exercises SET uniformSets = 1 WHERE id = ?', [exercise.id]);
             }
         });
@@ -393,11 +414,26 @@ export class WorkoutRepository
         return this.db.read((sql) => this.loadCompletions(sql, 'dateKey = ?', [date.toString()]));
     }
 
-    // Records the outcome of a routine for a day, replacing any earlier outcome for the same routine on that day. times says when the workout began and how long it ran; the outcome is stamped with the current time as the moment it stopped.
-    async recordCompletion(date : LocalDate, scheduleId : number | null, routineId : number | null, routineName : string, status : CompletionStatus, times : WorkoutTimes = UNTIMED) : Promise<void>
+    // Records the outcome of a routine for a day, replacing any earlier outcome for the same routine on that day. times says when the workout began and how long it ran. The outcome is stamped with the current time as the moment it stopped, unless endedAt names an earlier one for a workout that was marked done late.
+    async recordCompletion(
+        date : LocalDate,
+        scheduleId : number | null,
+        routineId : number | null,
+        routineName : string,
+        status : CompletionStatus,
+        times : WorkoutTimes = UNTIMED,
+        endedAt : number | null = null
+    ) : Promise<void>
     {
-        const completion = new WorkoutCompletion({ date, scheduleId, routineId, routineName, status, completedAt: this.clock(), startedAt: times.startedAt, durationSeconds: times.durationSeconds });
+        const completion = new WorkoutCompletion({ date, scheduleId, routineId, routineName, status, completedAt: endedAt ?? this.clock(), startedAt: times.startedAt, durationSeconds: times.durationSeconds });
         await this.db.write(['workout_completions'], (sql) => this.recordCompletionTx(sql, completion));
+    }
+
+    // Moves the moment a finished workout ended, with the length that goes with it. Used to correct a workout that was marked done long after it was over.
+    async updateCompletionEnd(completionId : number, completedAt : number, durationSeconds : number | null) : Promise<void>
+    {
+        await this.db.write(['workout_completions'], (sql) =>
+            sql.run('UPDATE workout_completions SET completedAt = ?, durationSeconds = ? WHERE id = ?', [completedAt, durationSeconds, completionId]));
     }
 
     // --- Progress ---
@@ -442,13 +478,49 @@ export class WorkoutRepository
         });
     }
 
-    // Sparkline points per exercise, normalised into each exercise's current weight unit so sessions logged in different units chart on one scale.
+    // Completion times of the sets logged for other exercises on the days this exercise was trained, by ISO date key. An exercise done in a superset is rested from its partner's set, not from its own previous one, so the rest between its sets cannot be worked out from its own times alone.
+    observeNeighbourSetTimes(exerciseId : number) : Observable<ReadonlyMap<string, number[]>>
+    {
+        return this.db.observe(PROGRESS_TABLES, async (sql) =>
+        {
+            const rows = await sql.all<{ dateKey : string; completedAt : number }>(
+                'SELECT p.dateKey AS dateKey, s.completedAt AS completedAt FROM progress_sets s JOIN exercise_progress p ON p.id = s.progressId WHERE s.skipped = 0 AND s.completedAt IS NOT NULL AND p.exerciseId != ? AND p.dateKey IN (SELECT dateKey FROM exercise_progress WHERE exerciseId = ?)',
+                [exerciseId, exerciseId]
+            );
+            const result = new Map<string, number[]>();
+            for (const [dateKey, sets] of groupBy(rows, (row) => row.dateKey))
+            {
+                result.set(dateKey, sets.map((set) => set.completedAt));
+            }
+            return result;
+        });
+    }
+
+    // Working sets performed between two days (both included), one row per exercise and day. Exercises without a muscle group are left out, since there is nothing to count them under.
+    observeMuscleSetCounts(from : LocalDate, to : LocalDate) : Observable<MuscleSetCount[]>
+    {
+        return this.db.observe([...PROGRESS_TABLES, 'exercises'], async (sql) =>
+        {
+            const rows = await sql.all<MuscleSetRow>(
+                'SELECT p.dateKey AS dateKey, e.muscleGroups AS muscleGroups, COUNT(s.id) AS sets FROM progress_sets s JOIN exercise_progress p ON p.id = s.progressId JOIN exercises e ON e.id = p.exerciseId WHERE s.skipped = 0 AND s.warmup = 0 AND e.muscleGroups != \'\' AND p.dateKey >= ? AND p.dateKey <= ? GROUP BY p.dateKey, e.id',
+                [from.toString(), to.toString()]
+            );
+            return rows.flatMap((row) : MuscleSetCount[] =>
+            {
+                const date = LocalDate.tryParse(row.dateKey);
+                const groups = MuscleGroup.parseList(row.muscleGroups);
+                return date == null || groups.length === 0 ? [] : [{ date, groups, sets: row.sets }];
+            });
+        });
+    }
+
+    // Sparkline points per exercise, normalised into each exercise's current weight unit so sessions logged in different units chart on one scale. Warm-up sets are left out, so a session shows its best working weight.
     observeSparklines() : Observable<ReadonlyMap<number, SparklinePoint[]>>
     {
         return this.db.observe([...PROGRESS_TABLES, 'exercises'], async (sql) =>
         {
             const rows = await sql.all<SparklineRow>(
-                'SELECT p.exerciseId AS exerciseId, p.id AS entryId, p.dateKey AS dateKey, p.completedAt AS completedAt, p.weightUnit AS weightUnit, MAX(s.weight) AS maxWeight FROM exercise_progress p JOIN progress_sets s ON s.progressId = p.id WHERE s.skipped = 0 GROUP BY p.id ORDER BY p.exerciseId ASC, p.dateKey ASC, p.completedAt ASC'
+                'SELECT p.exerciseId AS exerciseId, p.id AS entryId, p.dateKey AS dateKey, p.completedAt AS completedAt, p.weightUnit AS weightUnit, MAX(s.weight) AS maxWeight FROM exercise_progress p JOIN progress_sets s ON s.progressId = p.id WHERE s.skipped = 0 AND s.warmup = 0 GROUP BY p.id ORDER BY p.exerciseId ASC, p.dateKey ASC, p.completedAt ASC'
             );
             const units = await sql.all<{ id : number; weightUnit : string }>('SELECT id, weightUnit FROM exercises');
             const unitByExercise = new Map(units.map((row) => [row.id, WeightUnit.fromKey(row.weightUnit)]));
@@ -648,7 +720,7 @@ export class WorkoutRepository
                         const options = slot.options
                             .filter((option) => exerciseIds.has(option.id))
                             .map((option) => option.copy({ id: exerciseIds.get(option.id) as number }));
-                        return options.length === 0 ? null : new RoutineSlot(options, Math.min(slot.safePreferredIndex, options.length - 1));
+                        return options.length === 0 ? null : slot.copy({ options, preferredIndex: Math.min(slot.safePreferredIndex, options.length - 1) });
                     })
                     .filter((slot) : slot is RoutineSlot => slot != null);
                 routineIds.set(routine.id, await this.saveRoutineTx(sql, routine.copy({ id: 0, slots })));
@@ -696,12 +768,14 @@ export class WorkoutRepository
             exercise.distanceUnit.storageKey,
             exercise.restSeconds,
             exercise.repRange?.min ?? null,
-            exercise.repRange?.max ?? null
+            exercise.repRange?.max ?? null,
+            toSqlBoolean(exercise.bodyweight),
+            MuscleGroup.formatList(exercise.muscleGroups)
         ];
         if (exercise.id === 0)
         {
             const result = await sql.run(
-                `INSERT INTO exercises (name, description, metric, uniformSets, barExercise, weightUnit, distanceUnit, restSeconds, repRangeMin, repRangeMax, syncId, createdAt) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ${INSERT_SYNC_ID}, ?)`,
+                `INSERT INTO exercises (name, description, metric, uniformSets, barExercise, weightUnit, distanceUnit, restSeconds, repRangeMin, repRangeMax, bodyweight, muscleGroups, syncId, createdAt) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ${INSERT_SYNC_ID}, ?)`,
                 [...columns, exercise.syncId, this.clock()]
             );
             id = result.lastInsertRowId;
@@ -709,7 +783,7 @@ export class WorkoutRepository
         else
         {
             await sql.run(
-                `UPDATE exercises SET name = ?, description = ?, metric = ?, uniformSets = ?, barExercise = ?, weightUnit = ?, distanceUnit = ?, restSeconds = ?, repRangeMin = ?, repRangeMax = ?, syncId = ${KEEP_SYNC_ID} WHERE id = ?`,
+                `UPDATE exercises SET name = ?, description = ?, metric = ?, uniformSets = ?, barExercise = ?, weightUnit = ?, distanceUnit = ?, restSeconds = ?, repRangeMin = ?, repRangeMax = ?, bodyweight = ?, muscleGroups = ?, syncId = ${KEEP_SYNC_ID} WHERE id = ?`,
                 [...columns, exercise.syncId, exercise.id]
             );
             await sql.run('DELETE FROM exercise_sets WHERE exerciseId = ?', [exercise.id]);
@@ -724,7 +798,10 @@ export class WorkoutRepository
         for (let index = 0; index < sets.length; index++)
         {
             const set = sets[index];
-            await sql.run('INSERT INTO exercise_sets (exerciseId, setNumber, value, weight, note) VALUES (?, ?, ?, ?, ?)', [exerciseId, index, set.value, set.weight, set.note]);
+            await sql.run(
+                'INSERT INTO exercise_sets (exerciseId, setNumber, value, weight, note, warmup) VALUES (?, ?, ?, ?, ?, ?)',
+                [exerciseId, index, set.value, set.weight, set.note, toSqlBoolean(set.warmup)]
+            );
         }
     }
 
@@ -777,8 +854,8 @@ export class WorkoutRepository
             for (let altIndex = 0; altIndex < slot.options.length; altIndex++)
             {
                 await sql.run(
-                    'INSERT INTO routine_exercises (routineId, exerciseId, slotOrder, altOrder, preferred) VALUES (?, ?, ?, ?, ?)',
-                    [id, slot.options[altIndex].id, slotIndex, altIndex, toSqlBoolean(altIndex === slot.safePreferredIndex)]
+                    'INSERT INTO routine_exercises (routineId, exerciseId, slotOrder, altOrder, preferred, supersetGroup) VALUES (?, ?, ?, ?, ?, ?)',
+                    [id, slot.options[altIndex].id, slotIndex, altIndex, toSqlBoolean(altIndex === slot.safePreferredIndex), slot.group]
                 );
             }
         }
@@ -867,8 +944,8 @@ export class WorkoutRepository
         {
             const set = entry.sets[index];
             await sql.run(
-                'INSERT INTO progress_sets (progressId, setNumber, value, weight, skipped, completedAt) VALUES (?, ?, ?, ?, ?, ?)',
-                [id, index, set.value, set.weight, toSqlBoolean(set.skipped), set.completedAt]
+                'INSERT INTO progress_sets (progressId, setNumber, value, weight, skipped, completedAt, warmup) VALUES (?, ?, ?, ?, ?, ?, ?)',
+                [id, index, set.value, set.weight, toSqlBoolean(set.skipped), set.completedAt, toSqlBoolean(set.warmup)]
             );
         }
         return id;
@@ -898,7 +975,7 @@ export class WorkoutRepository
                 usedHere.add(id);
                 stored.push(option.copy({ id }));
             }
-            slots.push(new RoutineSlot(stored, slot.safePreferredIndex));
+            slots.push(slot.copy({ options: stored, preferredIndex: slot.safePreferredIndex }));
         }
         return this.saveRoutineTx(sql, routine.copy({ id: 0, syncId: linked ? routine.syncId : '', slots }));
     }
@@ -1043,7 +1120,7 @@ export class WorkoutRepository
         const routineIds = new Map<Routine, number>();
         for (const routine of [...plan.newRoutines, ...plan.changedRoutines])
         {
-            const slots = routine.slots.map((slot) => new RoutineSlot(slot.options.map(stored), slot.safePreferredIndex));
+            const slots = routine.slots.map((slot) => slot.copy({ options: slot.options.map(stored), preferredIndex: slot.safePreferredIndex }));
             routineIds.set(routine, await this.saveRoutineTx(sql, routine.copy({ slots })));
         }
         const days = plan.schedule.days.map((day) => day.map((routine) => routine.id !== 0 ? routine : routine.copy({ id: routineIds.get(routine) as number })));

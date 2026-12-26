@@ -3,11 +3,13 @@ import { FlatList, StyleSheet, View } from 'react-native';
 import { FAB, Text, TextInput } from 'react-native-paper';
 import * as Formatters from '../../domain/logic/Formatters';
 import { Exercise } from '../../domain/model/Exercise';
+import { MuscleGroup } from '../../domain/model/MuscleGroup';
 import { ExerciseMetric } from '../../domain/model/Units';
 import { useAppContainer, useObservable, useViewModel } from '../common/AppContext';
 import { reportFailure } from '../common/Reporting';
 import { AppCard, ChipRow, EmptyState, IndexBadge, LoadingBox, SectionLabel, StatChip } from '../components/Common';
 import { ConfirmDialog } from '../components/Dialogs';
+import { MuscleFilterBar } from '../components/MuscleFilterBar';
 import { OverflowMenu } from '../components/OverflowMenu';
 import { ScreenScaffold, useSnackbar } from '../components/ScreenScaffold';
 import { useAppNavigation } from '../navigation/Routes';
@@ -17,7 +19,7 @@ import { ExerciseListUiState, ExerciseListViewModel, initialExerciseListState } 
 
 /*
  * ExerciseListScreen
- * Searchable exercise library. Each card shows the exercise's set defaults as chips and offers edit, duplicate, progress, clear-history, and delete actions.
+ * Searchable exercise library that can be narrowed to one muscle group. Each card shows the exercise's muscle groups and its set defaults as chips, and offers edit, duplicate, progress, clear-history, and delete actions.
  */
 export function ExerciseListScreen() : React.JSX.Element
 {
@@ -43,7 +45,7 @@ export function ExerciseListScreen() : React.JSX.Element
                     keyExtractor={(exercise) => String(exercise.id)}
                     contentContainerStyle={styles.list}
                     keyboardShouldPersistTaps="handled"
-                    ListHeaderComponent={<ListHeader state={state} onQuery={(value) => viewModel.setQuery(value)} onCreate={onCreate} />}
+                    ListHeaderComponent={<ListHeader state={state} onQuery={(value) => viewModel.setQuery(value)} onMuscleFilter={(group) => viewModel.setMuscleFilter(group)} onCreate={onCreate} />}
                     renderItem={({ item, index }) => (
                         <ExerciseCard
                             index={index + 1}
@@ -97,7 +99,15 @@ function Separator() : React.JSX.Element
     return <View style={styles.separator} />;
 }
 
-function ListHeader({ state, onQuery, onCreate } : { state : ExerciseListUiState; onQuery : (value : string) => void; onCreate : () => void }) : React.JSX.Element
+interface ListHeaderProps
+{
+    state : ExerciseListUiState;
+    onQuery : (value : string) => void;
+    onMuscleFilter : (group : MuscleGroup | null) => void;
+    onCreate : () => void;
+}
+
+function ListHeader({ state, onQuery, onMuscleFilter, onCreate } : ListHeaderProps) : React.JSX.Element
 {
     const theme = useAppTheme();
     let footer : React.JSX.Element;
@@ -115,7 +125,7 @@ function ListHeader({ state, onQuery, onCreate } : { state : ExerciseListUiState
     }
     else if (state.exercises.length === 0)
     {
-        footer = <EmptyState icon={AppIcons.search} title="No matches" subtitle="Try a different search term." />;
+        footer = <EmptyState icon={AppIcons.search} title="No matches" subtitle={state.muscleFilter != null ? 'Try a different search term or muscle group.' : 'Try a different search term.'} />;
     }
     else
     {
@@ -136,6 +146,7 @@ function ListHeader({ state, onQuery, onCreate } : { state : ExerciseListUiState
                 outlineStyle={{ borderRadius: theme.shapes.medium }}
                 testID="exerciseSearch"
             />
+            <MuscleFilterBar groups={state.muscleGroups} selected={state.muscleFilter} onSelect={onMuscleFilter} testIDPrefix="muscleFilter" style={styles.filterBar} />
             {footer}
         </View>
     );
@@ -163,6 +174,9 @@ function ExerciseCard({ index, exercise, sessionCount, showDescription, onEdit, 
                 <IndexBadge index={index} />
                 <View style={[styles.flex, styles.titleBlock]}>
                     <Text variant="titleMedium" numberOfLines={1}>{exercise.name}</Text>
+                    {exercise.muscleGroups.length > 0
+                        ? <Text variant="labelMedium" numberOfLines={1} style={{ color: theme.colors.primary }} testID={`exerciseMuscles-${exercise.name}`}>{muscleLine(exercise)}</Text>
+                        : null}
                     {showDescription && exercise.description.trim().length > 0
                         ? <Text variant="bodySmall" numberOfLines={1} style={{ color: theme.colors.onSurfaceVariant }}>{exercise.description}</Text>
                         : null}
@@ -181,7 +195,8 @@ function ExerciseCard({ index, exercise, sessionCount, showDescription, onEdit, 
             <ChipRow style={styles.chips}>
                 <StatChip text={Formatters.count(exercise.setCount, 'set')} />
                 <StatChip text={valueChip(exercise)} />
-                {exercise.hasWeight ? <StatChip text={weightChip(exercise)} /> : null}
+                {exercise.hasWeight || exercise.bodyweight ? <StatChip text={weightChip(exercise)} /> : null}
+                {exercise.warmupCount > 0 ? <StatChip text={Formatters.count(exercise.warmupCount, 'warm-up')} /> : null}
                 {exercise.barExercise ? <StatChip text="Barbell" /> : null}
                 {exercise.restSeconds > 0 ? <StatChip text={`Rest ${Formatters.restLabel(exercise.restSeconds)}`} /> : null}
                 {sessionCount > 0 ? <StatChip text={Formatters.count(sessionCount, 'session')} emphasized /> : null}
@@ -190,9 +205,16 @@ function ExerciseCard({ index, exercise, sessionCount, showDescription, onEdit, 
     );
 }
 
+// "Chest · Triceps"
+export function muscleLine(exercise : Exercise) : string
+{
+    return exercise.muscleGroups.map((group) => group.displayName).join(' · ');
+}
+
+// The chips describe the working sets. Warm-ups are lighter by design and get a chip of their own, so they must not turn "10 reps" into "Varies".
 export function valueChip(exercise : Exercise) : string
 {
-    const sets = exercise.sets;
+    const sets = exercise.workingSets;
     const first = sets[0];
     if (first == null)
     {
@@ -215,13 +237,13 @@ export function valueChip(exercise : Exercise) : string
 
 export function weightChip(exercise : Exercise) : string
 {
-    const weights = exercise.sets.map((set) => set.weight);
+    const weights = exercise.workingSets.map((set) => set.weight);
     const first = weights[0] ?? 0;
     if (!weights.every((weight) => weight === first))
     {
-        return `${Formatters.weight(Math.min(...weights))}–${Formatters.weight(Math.max(...weights))} ${exercise.weightUnit.label}`;
+        return `${exercise.bodyweight ? 'BW + ' : ''}${Formatters.weight(Math.min(...weights))}–${Formatters.weight(Math.max(...weights))} ${exercise.weightUnit.label}`;
     }
-    return Formatters.weight(first, exercise.weightUnit);
+    return Formatters.load(first, exercise.weightUnit, exercise.bodyweight);
 }
 
 const styles = StyleSheet.create({
@@ -230,6 +252,7 @@ const styles = StyleSheet.create({
     list: { paddingHorizontal: 16, paddingTop: 4, paddingBottom: 96 },
     separator: { height: 10 },
     countLabel: { marginTop: 6 },
+    filterBar: { marginTop: 10 },
     titleBlock: { marginLeft: 12 },
     chips: { marginTop: 10 }
 });

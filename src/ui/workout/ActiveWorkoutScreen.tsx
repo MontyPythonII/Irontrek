@@ -4,7 +4,9 @@ import React, { memo, useCallback, useEffect, useRef, useState } from 'react';
 import { Animated, PermissionsAndroid, Platform, Pressable, ScrollView, StyleSheet, View } from 'react-native';
 import { Button, Chip, Icon, IconButton, Menu, ProgressBar, Text, TouchableRipple } from 'react-native-paper';
 import * as Formatters from '../../domain/logic/Formatters';
+import * as Supersets from '../../domain/logic/Supersets';
 import * as WorkoutTiming from '../../domain/logic/WorkoutTiming';
+import { setLabel } from '../../domain/model/Exercise';
 import { ExerciseMetric } from '../../domain/model/Units';
 import { NativeTimerHost, WorkoutCues, WorkoutNotifier } from '../../native/PlatformWorkout';
 import { useAppContainer, useObservable, useViewModel } from '../common/AppContext';
@@ -25,12 +27,14 @@ const PREP_REFRESH_MILLIS = 200;
 // Twice a second, so the elapsed clock never visibly skips one when a refresh lands late.
 const ELAPSED_REFRESH_MILLIS = 500;
 
-// What a completed set shows in its row: the value, plus the weight when one was lifted.
+const NO_TIMES : readonly number[] = [];
+
+// What a completed set shows in its row: the value, plus the weight when one was lifted. A bodyweight exercise always says what it was done against, so a set with nothing added reads "8 × Bodyweight".
 export function performedLabel(entry : ExerciseState, set : SetState) : string
 {
     const value = Formatters.metricValue(entry.exercise.metric, entry.resolveValue(set), entry.distanceUnit);
     const weight = entry.resolveWeight(set);
-    return weight > 0 ? `${value} × ${Formatters.weight(weight, entry.weightUnit)}` : value;
+    return weight > 0 || entry.exercise.bodyweight ? `${value} × ${Formatters.load(weight, entry.weightUnit, entry.exercise.bodyweight)}` : value;
 }
 
 // The note shown above a set's reps field. It is guidance only: nothing checks the logged reps against it.
@@ -40,9 +44,13 @@ export function repRangeHint(entry : ExerciseState) : string | null
     return range == null ? null : `Suggested ${Formatters.repRange(range)}`;
 }
 
-// Barbell lifts can be typed as the total or as plates per side; whichever is typed, the helper shows the other so the bar maths is always visible.
+// Barbell lifts can be typed as the total or as plates per side; whichever is typed, the helper shows the other so the bar maths is always visible. A bodyweight exercise says that its field is only for what is added on top.
 export function weightHelper(entry : ExerciseState, set : SetState) : string | null
 {
+    if (entry.exercise.bodyweight)
+    {
+        return 'Added to bodyweight';
+    }
     if (!entry.exercise.barExercise)
     {
         return null;
@@ -93,19 +101,46 @@ export function timedDisplay(set : SetState, target : number, now : number) : Ti
     return { value, caption, preparing: prepRemaining != null, buttonLabel };
 }
 
-// What a finished exercise's card says about the clock: how long the exercise was in progress and the average time between its sets. Null when nothing was timed, as in a session saved before workouts were.
-export function exerciseTimingLabel(entry : ExerciseState) : string | null
+// What a finished exercise's card says about the clock: how long the exercise was in progress and the average time between its sets. Null when nothing was timed, as in a session saved before workouts were. neighbourTimes are the set times of the exercises it was supersetted with, which is where its rests are counted from.
+export function exerciseTimingLabel(entry : ExerciseState, neighbourTimes : readonly number[] = NO_TIMES) : string | null
 {
     const duration = entry.startedAt == null ? null : Math.floor(entry.clock.elapsedMillis / 1000);
-    return Formatters.captionLine(Formatters.timingParts(duration, WorkoutTiming.averageRest(entry.exercise.metric, entry.performed ?? [])));
+    return Formatters.captionLine(Formatters.timingParts(duration, WorkoutTiming.averageRest(entry.exercise.metric, entry.performed ?? [], neighbourTimes)));
 }
 
 // What the question about a timed set says under its title, so it is clear which set is being asked about.
 export function timeCheckDescription(state : WorkoutUiState, check : TimeCheck) : string
 {
     const entry = activeEntry(state, check.slotIndex);
-    const which = entry == null ? `Set ${check.setIndex + 1}` : `${entry.exercise.name}, set ${check.setIndex + 1}`;
+    const which = entry == null ? `Set ${check.setIndex + 1}` : `${entry.exercise.name}, ${setLabel(entry.sets, check.setIndex).toLowerCase()}`;
     return `${which}. Enter the time you actually did and that is what gets logged.`;
+}
+
+// "Superset · 1 of 2" for a slot trained together with its neighbours, null for one that stands alone.
+export function blockCaptionFor(state : WorkoutUiState, slotIndex : number) : string | null
+{
+    const block = state.blockOf(slotIndex);
+    return block.length > 1 ? `${Supersets.blockLabel(block.length)} · ${block.indexOf(slotIndex) + 1} of ${block.length}` : null;
+}
+
+// When the sets of the other exercises in a slot's superset were marked done, so its own rests can be counted from them. Empty for a slot that stands alone, always as the same array so an unchanged card is not redrawn.
+export function blockSetTimes(state : WorkoutUiState, slotIndex : number) : readonly number[]
+{
+    const others = state.blockOf(slotIndex).filter((member) => member !== slotIndex);
+    if (others.length === 0)
+    {
+        return NO_TIMES;
+    }
+    return others
+        .map((member) => activeEntry(state, member))
+        .flatMap((entry) => entry == null ? [] : (entry.performed ?? entry.sets.filter((set) => set.completed)).map((set) => set.completedAt))
+        .filter((time) : time is number => time != null);
+}
+
+// What "When did you finish?" says: when the last set was logged and how long ago that was.
+export function finishCheckMessage(lastSetAt : number, now : number) : string
+{
+    return `Your last set was logged at ${Formatters.timeOfDay(lastSetAt)}, ${Formatters.longDuration(Math.max(now - lastSetAt, 0) / 1000)} ago. Did the workout end then, or is it ending now?`;
 }
 
 // Ticks a clock while active so the "get ready" count redraws even though the session state does not change during the prep buffer.
@@ -236,6 +271,8 @@ export function ActiveWorkoutScreen() : React.JSX.Element
                             slot={slot}
                             restRunningHere={state.rest?.slotIndex === index}
                             showDescriptions={state.showDescriptions}
+                            blockCaption={blockCaptionFor(state, index)}
+                            neighbourTimes={blockSetTimes(state, index)}
                             controller={controller}
                             onEditRest={onEditRest}
                             onEditDuration={onEditDuration}
@@ -366,15 +403,32 @@ interface SlotCardProps
     slot : SlotState;
     restRunningHere : boolean;
     showDescriptions : boolean;
+    blockCaption : string | null;
+    neighbourTimes : readonly number[];
     controller : ActiveWorkoutController;
     onEditRest : (slotIndex : number) => void;
     onEditDuration : (slotIndex : number, setIndex : number) => void;
 }
 
+// The neighbours' set times arrive as a fresh list on every draw, so they are compared by content; everything else is immutable and compared as it is.
+function sameSlotCardProps(previous : SlotCardProps, next : SlotCardProps) : boolean
+{
+    const sameTimes = previous.neighbourTimes.length === next.neighbourTimes.length && previous.neighbourTimes.every((time, index) => time === next.neighbourTimes[index]);
+    return sameTimes
+        && previous.slotIndex === next.slotIndex
+        && previous.slot === next.slot
+        && previous.restRunningHere === next.restRunningHere
+        && previous.showDescriptions === next.showDescriptions
+        && previous.blockCaption === next.blockCaption
+        && previous.controller === next.controller
+        && previous.onEditRest === next.onEditRest
+        && previous.onEditDuration === next.onEditDuration;
+}
+
 // Memoised so a ticking countdown in one card does not redraw the others; slot states are immutable and only replaced when they change.
 const SlotCard = memo(function SlotCard(props : SlotCardProps) : React.JSX.Element
 {
-    const { slotIndex, slot, controller } = props;
+    const { slotIndex, slot, controller, blockCaption, neighbourTimes } = props;
     const entry = slot.active;
     switch (entry.status)
     {
@@ -383,11 +437,22 @@ const SlotCard = memo(function SlotCard(props : SlotCardProps) : React.JSX.Eleme
         case 'ACTIVE':
             return <ActiveCard {...props} />;
         case 'COMPLETED':
-            return <DoneCard slotIndex={slotIndex} entry={entry} onEdit={() => controller.reopenExercise(slotIndex)} />;
+            return <DoneCard slotIndex={slotIndex} entry={entry} blockCaption={blockCaption} neighbourTimes={neighbourTimes} onEdit={() => controller.reopenExercise(slotIndex)} />;
         case 'SKIPPED':
-            return <SkippedCard slotIndex={slotIndex} entry={entry} onUndo={() => controller.undoSkip(slotIndex)} />;
+            return <SkippedCard slotIndex={slotIndex} entry={entry} blockCaption={blockCaption} onUndo={() => controller.undoSkip(slotIndex)} />;
     }
-});
+}, sameSlotCardProps);
+
+// The line that marks a card as part of a superset or circuit, shown above the exercise's name.
+function BlockCaption({ caption, testID } : { caption : string | null; testID : string }) : React.JSX.Element | null
+{
+    const theme = useAppTheme();
+    if (caption == null)
+    {
+        return null;
+    }
+    return <Text variant="labelSmall" style={{ color: theme.colors.tertiary }} testID={testID}>{caption.toUpperCase()}</Text>;
+}
 
 // What the switch control says next to its button: the other exercises the slot could be, so the choice is visible without opening the menu.
 export function alternativesLabel(slot : SlotState) : string
@@ -456,7 +521,7 @@ function Description({ text, show } : { text : string; show : boolean }) : React
     return <Text variant="bodySmall" numberOfLines={2} style={{ color: theme.colors.onSurfaceVariant }}>{text}</Text>;
 }
 
-function PendingCard({ slotIndex, slot, showDescriptions, controller } : SlotCardProps) : React.JSX.Element
+function PendingCard({ slotIndex, slot, showDescriptions, blockCaption, controller } : SlotCardProps) : React.JSX.Element
 {
     const theme = useAppTheme();
     const exercise = slot.active.exercise;
@@ -466,6 +531,7 @@ function PendingCard({ slotIndex, slot, showDescriptions, controller } : SlotCar
             <View style={styles.inlineRow}>
                 <IndexBadge index={slotIndex + 1} />
                 <View style={[styles.flex, styles.titleBlock]}>
+                    <BlockCaption caption={blockCaption} testID={`${tag}-block`} />
                     <Text variant="titleMedium" numberOfLines={2}>{exercise.name}</Text>
                     <Text variant="bodySmall" style={{ color: theme.colors.onSurfaceVariant }}>{Formatters.setsSummary(exercise)}</Text>
                     <Description text={exercise.description} show={showDescriptions} />
@@ -480,7 +546,7 @@ function PendingCard({ slotIndex, slot, showDescriptions, controller } : SlotCar
     );
 }
 
-function ActiveCard({ slotIndex, slot, showDescriptions, controller, onEditRest, onEditDuration } : SlotCardProps) : React.JSX.Element
+function ActiveCard({ slotIndex, slot, showDescriptions, blockCaption, controller, onEditRest, onEditDuration } : SlotCardProps) : React.JSX.Element
 {
     const theme = useAppTheme();
     const entry = slot.active;
@@ -491,6 +557,7 @@ function ActiveCard({ slotIndex, slot, showDescriptions, controller, onEditRest,
             <View style={styles.inlineRow}>
                 <IndexBadge index={slotIndex + 1} filled />
                 <View style={[styles.flex, styles.titleBlock]}>
+                    <BlockCaption caption={blockCaption} testID={`${tag}-block`} />
                     <Text variant="titleMedium" numberOfLines={2}>{exercise.name}</Text>
                     <Description text={exercise.description} show={showDescriptions} />
                 </View>
@@ -498,6 +565,11 @@ function ActiveCard({ slotIndex, slot, showDescriptions, controller, onEditRest,
                     {entry.restSeconds > 0 ? `Rest ${Formatters.restLabel(entry.restSeconds)}` : 'Set rest'}
                 </Chip>
             </View>
+            {blockCaption != null ? (
+                <Text variant="bodySmall" style={[styles.hint, { color: theme.colors.onSurfaceVariant }]} testID={`${tag}-blockHint`}>
+                    Do one set of each exercise back to back. The rest starts once the round is done.
+                </Text>
+            ) : null}
             <SwitchMenu slotIndex={slotIndex} slot={slot} controller={controller} />
             <ChipRow style={styles.unitChips}>
                 <Chip mode="outlined" icon={AppIcons.swap} onPress={() => controller.toggleWeightUnit(slotIndex)} testID={`${tag}-unit`}>
@@ -599,7 +671,7 @@ function SetRow({ slotIndex, setIndex, entry, set, controller, onEditDuration } 
     return (
         <View style={[styles.setRow, { backgroundColor: background, borderRadius: theme.shapes.small }]} testID={`${tag}-row`}>
             <View style={styles.inlineRow}>
-                <Text variant="titleSmall" style={{ color: theme.colors.primary }}>{`Set ${setIndex + 1}`}</Text>
+                <Text variant="titleSmall" style={{ color: set.warmup ? theme.colors.onSurfaceVariant : theme.colors.primary }} testID={`${tag}-label`}>{setLabel(entry.sets, setIndex)}</Text>
                 {set.note.trim().length > 0
                     ? <Text variant="bodySmall" numberOfLines={1} style={[styles.note, { color: theme.colors.tertiary }]}>{set.note}</Text>
                     : null}
@@ -695,11 +767,20 @@ function TimedSetControls({ slotIndex, setIndex, entry, set, controller, onEditD
     );
 }
 
-function DoneCard({ slotIndex, entry, onEdit } : { slotIndex : number; entry : ExerciseState; onEdit : () => void }) : React.JSX.Element
+interface DoneCardProps
+{
+    slotIndex : number;
+    entry : ExerciseState;
+    blockCaption : string | null;
+    neighbourTimes : readonly number[];
+    onEdit : () => void;
+}
+
+function DoneCard({ slotIndex, entry, blockCaption, neighbourTimes, onEdit } : DoneCardProps) : React.JSX.Element
 {
     const theme = useAppTheme();
     const tag = `slot${slotIndex + 1}`;
-    const timing = exerciseTimingLabel(entry);
+    const timing = exerciseTimingLabel(entry, neighbourTimes);
     return (
         <AppCard containerColor={withAlpha(theme.colors.primaryContainer, 0.3)} borderColor={withAlpha(theme.colors.primary, 0.4)} testID={`${tag}-done`}>
             <View style={styles.inlineRow}>
@@ -707,9 +788,10 @@ function DoneCard({ slotIndex, entry, onEdit } : { slotIndex : number; entry : E
                     <Icon source={AppIcons.check} size={20} color={theme.colors.onPrimary} />
                 </View>
                 <View style={[styles.flex, styles.titleBlock]}>
+                    <BlockCaption caption={blockCaption} testID={`${tag}-block`} />
                     <Text variant="titleMedium" numberOfLines={2}>{`${slotIndex + 1}. ${entry.exercise.name}`}</Text>
-                    <Text variant="bodySmall" style={{ color: theme.colors.onSurfaceVariant }}>
-                        {Formatters.performedSummary(entry.exercise.metric, entry.performed ?? [], entry.weightUnit, entry.distanceUnit)}
+                    <Text variant="bodySmall" style={{ color: theme.colors.onSurfaceVariant }} testID={`${tag}-summary`}>
+                        {Formatters.performedSummary(entry.exercise.metric, entry.performed ?? [], entry.weightUnit, entry.distanceUnit, entry.exercise.bodyweight)}
                     </Text>
                     {timing != null
                         ? <Text variant="bodySmall" style={{ color: theme.colors.onSurfaceVariant }} testID={`${tag}-timing`}>{timing}</Text>
@@ -721,7 +803,7 @@ function DoneCard({ slotIndex, entry, onEdit } : { slotIndex : number; entry : E
     );
 }
 
-function SkippedCard({ slotIndex, entry, onUndo } : { slotIndex : number; entry : ExerciseState; onUndo : () => void }) : React.JSX.Element
+function SkippedCard({ slotIndex, entry, blockCaption, onUndo } : { slotIndex : number; entry : ExerciseState; blockCaption : string | null; onUndo : () => void }) : React.JSX.Element
 {
     const theme = useAppTheme();
     const tag = `slot${slotIndex + 1}`;
@@ -732,6 +814,7 @@ function SkippedCard({ slotIndex, entry, onUndo } : { slotIndex : number; entry 
                     <Icon source={AppIcons.skipNext} size={20} color={theme.colors.onSurfaceVariant} />
                 </View>
                 <View style={[styles.flex, styles.titleBlock]}>
+                    <BlockCaption caption={blockCaption} testID={`${tag}-block`} />
                     <Text variant="titleMedium" numberOfLines={2} style={{ color: theme.colors.onSurfaceVariant }}>{`${slotIndex + 1}. ${entry.exercise.name}`}</Text>
                     <Text variant="bodySmall" style={{ color: theme.colors.onSurfaceVariant }}>Skipped</Text>
                 </View>

@@ -1,8 +1,10 @@
 import { Exercise, ExerciseFields, ExerciseSet, RepRange } from '../model/Exercise';
 import { LocalDate } from '../model/LocalDate';
+import { MuscleGroup } from '../model/MuscleGroup';
 import { MAX_SLOT_OPTIONS, Routine, RoutineSlot } from '../model/Routine';
 import { Schedule, ScheduleFields } from '../model/Schedule';
 import { ExerciseMetric } from '../model/Units';
+import * as Supersets from './Supersets';
 import { alignSyncIds, isFirstUpdate, nameKey, randomSyncId, SyncIdAlignment } from './SyncIdAlignment';
 
 /*
@@ -85,40 +87,81 @@ export function mergeExercise(local : Exercise, incoming : Exercise, base : Exer
     const pick = <T>(read : (exercise : Exercise) => T, same? : (a : T, b : T) => boolean) : T => mergeValue(read(reference), read(incoming), read(local), same);
     const metric = pick((exercise) => exercise.metric);
     const untouched = !trained && (base == null || sameNumbers(local, base));
-    // Senders that predate rep ranges never write one, so on a first update a missing range says nothing about the sender's plan.
+    // Senders that predate rep ranges never write one, so on a first update a missing range says nothing about the sender's plan. The same goes for the bodyweight flag and the muscle groups, which the Kotlin app does not know.
     const rangeUnknown = base == null && incoming.repRange == null;
+    const bodyweightUnknown = base == null && !incoming.bodyweight;
+    const musclesUnknown = base == null && incoming.muscleGroups.length === 0;
+    const sets = mergeSets(local, incoming, reference, metric, untouched, base != null);
+    const barExercise = pick((exercise) => exercise.barExercise);
+    const bodyweight = bodyweightUnknown ? local.bodyweight : pick((exercise) => exercise.bodyweight);
+    // A lift cannot be both loaded by a bar and done against the body. If each phone chose one, the recipient's choice stands, as with any other change both made.
+    const clash = barExercise && bodyweight;
     return local.copy({
         name: pick((exercise) => exercise.name),
         description: pick((exercise) => exercise.description),
         metric,
         uniformSets: pick((exercise) => exercise.uniformSets),
-        barExercise: pick((exercise) => exercise.barExercise),
+        barExercise: clash ? local.barExercise : barExercise,
+        bodyweight: clash ? local.bodyweight : bodyweight,
         restSeconds: pick((exercise) => exercise.restSeconds),
         repRange: rangeUnknown ? local.repRange : pick((exercise) => exercise.repRange, sameRange),
-        ...mergeSets(local, incoming, reference, metric, untouched)
+        muscleGroups: musclesUnknown ? local.muscleGroups : pick((exercise) => exercise.muscleGroups, MuscleGroup.sameList),
+        ...sets
     });
 }
 
-// The sender's numbers are only taken while the recipient's are untouched (still what was received, or never trained on a first update), or when the metric switched and the old numbers no longer mean anything. Otherwise the recipient keeps their numbers and only the set count and set notes follow the sender.
-function mergeSets(local : Exercise, incoming : Exercise, base : Exercise, metric : ExerciseMetric, untouched : boolean) : Pick<ExerciseFields, 'sets' | 'weightUnit' | 'distanceUnit'>
+// The sender's numbers are only taken while the recipient's are untouched (still what was received, or never trained on a first update), or when the metric switched and the old numbers no longer mean anything; the sender's sets then replace the recipient's as they are, warm-ups included. Otherwise the recipient keeps their numbers and only the number of working sets and the set notes follow the sender. Warm-ups are merged as a list of their own, so a sender adding two warm-ups gives the recipient two warm-ups and not two more working sets.
+function mergeSets(local : Exercise, incoming : Exercise, base : Exercise, metric : ExerciseMetric, untouched : boolean, hasBase : boolean) : Pick<ExerciseFields, 'sets' | 'weightUnit' | 'distanceUnit'>
 {
     const takeSenders = metric !== local.metric || untouched;
     const source = takeSenders ? incoming : local;
-    const count = takeSenders ? incoming.sets.length : mergeValue(base.sets.length, incoming.sets.length, local.sets.length);
-    const sets = resize(source.sets, count).map((set, index) => new ExerciseSet(
-        set.value,
-        set.weight,
-        mergeValue(base.sets[index]?.note ?? '', incoming.sets[index]?.note ?? '', local.sets[index]?.note ?? '')
-    ));
-    return { sets, weightUnit: source.weightUnit, distanceUnit: source.distanceUnit };
+    const notes = (kind : boolean, index : number) : string => mergeValue(noteOf(base, kind, index), noteOf(incoming, kind, index), noteOf(local, kind, index));
+    if (takeSenders)
+    {
+        return { sets: withNotes(incoming.sets, notes), weightUnit: source.weightUnit, distanceUnit: source.distanceUnit };
+    }
+    const workingCount = mergeValue(base.workingSets.length, incoming.workingSets.length, local.workingSets.length);
+    const sets = [...mergeWarmups(local, incoming, base, hasBase), ...resize(local.workingSets, workingCount)];
+    return { sets: withNotes(sets, notes), weightUnit: source.weightUnit, distanceUnit: source.distanceUnit };
+}
+
+function warmupsOf(exercise : Exercise) : ExerciseSet[]
+{
+    return exercise.sets.filter((set) => set.warmup);
+}
+
+// The recipient's warm-ups stay unless the sender changed theirs and the recipient did not. The sender's are written in the sender's units, so they are only taken when the recipient uses the same ones, and a sender with none on a first update may simply predate warm-ups.
+function mergeWarmups(local : Exercise, incoming : Exercise, base : Exercise, hasBase : boolean) : ExerciseSet[]
+{
+    const sameUnits = incoming.weightUnit === local.weightUnit && incoming.distanceUnit === local.distanceUnit;
+    const unknown = !hasBase && warmupsOf(incoming).length === 0;
+    return sameUnits && !unknown ? mergeValue(warmupsOf(base), warmupsOf(incoming), warmupsOf(local), sameSetNumbers) : warmupsOf(local);
+}
+
+function sameSetNumbers(a : readonly ExerciseSet[], b : readonly ExerciseSet[]) : boolean
+{
+    return a.length === b.length && a.every((set, index) => set.value === b[index].value && set.weight === b[index].weight && set.warmup === b[index].warmup);
+}
+
+// A set's note is matched with the note of the same warm-up or working set in the other versions, counted within its own kind, so warm-ups added in front do not shift every note onto the wrong set.
+function noteOf(exercise : Exercise, warmup : boolean, index : number) : string
+{
+    return (warmup ? warmupsOf(exercise) : exercise.workingSets)[index]?.note ?? '';
+}
+
+function withNotes(sets : readonly ExerciseSet[], notes : (warmup : boolean, index : number) => string) : ExerciseSet[]
+{
+    const seen = { warmup: 0, working: 0 };
+    return sets.map((set) =>
+    {
+        const index = set.warmup ? seen.warmup++ : seen.working++;
+        return new ExerciseSet(set.value, set.weight, notes(set.warmup, index), false, null, set.warmup);
+    });
 }
 
 function sameNumbers(a : Exercise, b : Exercise) : boolean
 {
-    return a.weightUnit === b.weightUnit
-        && a.distanceUnit === b.distanceUnit
-        && a.sets.length === b.sets.length
-        && a.sets.every((set, index) => set.value === b.sets[index].value && set.weight === b.sets[index].weight);
+    return a.weightUnit === b.weightUnit && a.distanceUnit === b.distanceUnit && sameSetNumbers(a.sets, b.sets);
 }
 
 // Extra sets repeat the last one, as adding a set in the editor does.
@@ -144,6 +187,30 @@ function sameOptionalDate(a : LocalDate | null, b : LocalDate | null) : boolean
 function sameExercise(a : Exercise, b : Exercise) : boolean
 {
     return JSON.stringify(a.fields()) === JSON.stringify(b.fields());
+}
+
+function sameGroups(a : readonly number[], b : readonly number[]) : boolean
+{
+    return a.length === b.length && a.every((group, index) => group === b[index]);
+}
+
+// The superset a version of the routine has a merged slot in: that of its slot holding any of the merged slot's exercises, or none.
+function groupIn(routine : Routine, options : readonly Exercise[]) : number
+{
+    const ids = new Set(options.map((option) => option.syncId).filter((syncId) => syncId.length > 0));
+    return routine.slots.find((slot) => slot.options.some((option) => ids.has(option.syncId)))?.group ?? 0;
+}
+
+// How a routine's slots are linked is merged as one value, each version seen through the merged slot order: the sender's linking is taken only when the sender changed it and the recipient did not. Without a base the sender's plan wins, unless it links nothing at all, which is also what a sender that predates supersets sends.
+function mergeGroups(own : readonly number[], sender : readonly number[], base : readonly number[] | null) : number[]
+{
+    const local = Supersets.normaliseGroups(own);
+    const incoming = Supersets.normaliseGroups(sender);
+    if (base == null)
+    {
+        return incoming.some((group) => group !== 0) ? incoming : local;
+    }
+    return mergeValue(Supersets.normaliseGroups(base), incoming, local, sameGroups);
 }
 
 function indexBySyncId<T extends { syncId : string }>(items : readonly T[]) : Map<string, T>
@@ -279,18 +346,20 @@ class ScheduleMerger
             slots: slots.slots
         });
         this.mergedRoutines.set(id, merged);
-        if (slots.added || merged.name !== local.name || merged.description !== local.description)
+        if (slots.added || merged.name !== local.name || merged.description !== local.description || !sameGroups(merged.groups, slots.ownGroups))
         {
             this.changedRoutineIds.add(id);
         }
     }
 
-    // Keeps every local slot in its order. An incoming option joins the local slot holding one of its siblings; a slot with no local counterpart is inserted after the previous matched slot so it lands where the sender put it. Options the recipient removed since base stay removed.
-    private mergeSlots(local : Routine, incoming : Routine, base : Routine | null) : { slots : RoutineSlot[]; added : boolean }
+    // Keeps every local slot in its order. An incoming option joins the local slot holding one of its siblings; a slot with no local counterpart is inserted after the previous matched slot so it lands where the sender put it. Options the recipient removed since base stay removed. Alongside, it notes for each merged slot which superset the recipient and the sender have it in, so the links can be merged once the slots are settled.
+    private mergeSlots(local : Routine, incoming : Routine, base : Routine | null) : { slots : RoutineSlot[]; added : boolean; ownGroups : number[] }
     {
         const known = new Set((base ?? local).allExercises.map((exercise) => exercise.syncId));
         const options = local.slots.map((slot) => slot.options.map((option) => this.currentExercise(option)));
         const preferred = local.slots.map((slot) => slot.safePreferredIndex);
+        const ownGroups = local.slots.map((slot) => slot.group);
+        const senderGroups = local.slots.map(() => 0);
         const inRoutine = (syncId : string) : boolean => options.some((list) => list.some((option) => option.syncId === syncId));
         const incomingIds = new Set(incoming.allExercises.map((exercise) => exercise.syncId));
         // The two phones can hold one exercise as different rows (one row per routine on one phone, a single shared row on the other), and pairing links only one of them. A same-named exercise that is already in this routine and paired with nothing the sender has here is that exercise, so it stands in for the incoming option instead of gaining a twin.
@@ -317,6 +386,7 @@ class ScheduleMerger
                         added = true;
                     }
                 }
+                senderGroups[at] = slot.group;
                 cursor = at;
             }
             else if (fresh.length > 0)
@@ -325,10 +395,13 @@ class ScheduleMerger
                 const list = fresh.slice(0, MAX_SLOT_OPTIONS);
                 options.splice(cursor, 0, list.map((option) => this.resolveExercise(option)));
                 preferred.splice(cursor, 0, Math.max(list.indexOf(slot.primary), 0));
+                ownGroups.splice(cursor, 0, 0);
+                senderGroups.splice(cursor, 0, slot.group);
                 added = true;
             }
         }
-        return { slots: options.map((list, index) => new RoutineSlot(list, preferred[index])), added };
+        const groups = mergeGroups(ownGroups, senderGroups, base == null ? null : options.map((list) => groupIn(base, list)));
+        return { slots: options.map((list, index) => new RoutineSlot(list, preferred[index], groups[index])), added, ownGroups: Supersets.normaliseGroups(ownGroups) };
     }
 
     // A routine the sender put on a day is added there unless the recipient already has it on that day or took it off since base.
@@ -401,7 +474,7 @@ class ScheduleMerger
         }
         const created = incoming.copy({
             id: 0,
-            slots: incoming.slots.map((slot) => new RoutineSlot(slot.options.map((option) => this.resolveExercise(option)), slot.safePreferredIndex))
+            slots: incoming.slots.map((slot) => slot.copy({ options: slot.options.map((option) => this.resolveExercise(option)), preferredIndex: slot.safePreferredIndex }))
         });
         this.createdRoutines.set(incoming.syncId, created);
         return created;

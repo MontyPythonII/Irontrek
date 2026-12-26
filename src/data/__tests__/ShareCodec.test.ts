@@ -1,6 +1,7 @@
 import { deflate } from 'pako';
 import { Exercise, ExerciseSet, RepRange } from '../../domain/model/Exercise';
 import { LocalDate } from '../../domain/model/LocalDate';
+import { MuscleGroup } from '../../domain/model/MuscleGroup';
 import { Routine, RoutineSlot } from '../../domain/model/Routine';
 import { Schedule } from '../../domain/model/Schedule';
 import { ProgressEntry, WorkoutCompletion } from '../../domain/model/Tracking';
@@ -334,6 +335,173 @@ describe('ShareCodec sync and history', () =>
     {
         const history = historyOf(ShareCodec.decode(ShareCodec.encodeSchedule(linkedPlan, { progress: [logged.copy({ routineId: null, scheduleId: null })], completions: [] }))) as ShareCodec.SharedHistory;
         expect(history.progress[0].routineSyncId).toBeNull();
+    });
+});
+
+describe('ShareCodec warm-ups, bodyweight, muscle groups and supersets', () =>
+{
+    const warmedSquat = new Exercise({
+        name: 'Squat',
+        barExercise: true,
+        muscleGroups: [MuscleGroup.QUADS, MuscleGroup.GLUTES],
+        sets: [new ExerciseSet(5, 95, 'easy', false, null, true), new ExerciseSet(5, 185), new ExerciseSet(5, 185)]
+    });
+    const dips = Exercise.uniform({ name: 'Dips', sets: 3, value: 8, weight: 25, bodyweight: true, muscleGroups: [MuscleGroup.CHEST, MuscleGroup.TRICEPS] });
+    const curl = Exercise.uniform({ name: 'Leg Curl', sets: 3, value: 15, weight: 70 });
+    const raise = Exercise.uniform({ name: 'Calf Raise', sets: 3, value: 15, weight: 90 });
+    const legs = new Routine({ name: 'Legs', slots: [RoutineSlot.single(warmedSquat), RoutineSlot.single(dips), new RoutineSlot([curl], 0, 1), new RoutineSlot([raise], 0, 1)] });
+
+    function routineCode(slots : object[]) : string
+    {
+        return codeFor(JSON.stringify({ v: 2, type: 'routine', routine: { name: 'Legs', slots } }));
+    }
+
+    it('round-trips them in a routine code', () =>
+    {
+        const decoded = asRoutine(ShareCodec.decode(ShareCodec.encodeRoutine(legs)));
+        expect(decoded.groups).toEqual([0, 0, 1, 1]);
+        expect(decoded.blockOf(3)).toEqual([2, 3]);
+        const [squat, decodedDips] = decoded.primaryExercises;
+        expect(squat.sets).toEqual(warmedSquat.sets);
+        expect(squat.warmupCount).toBe(1);
+        expect(squat.muscleGroups).toEqual([MuscleGroup.GLUTES, MuscleGroup.QUADS]);
+        expect(squat.bodyweight).toBe(false);
+        expect(decodedDips.bodyweight).toBe(true);
+        expect(decodedDips.muscleGroups).toEqual([MuscleGroup.CHEST, MuscleGroup.TRICEPS]);
+        expect(decoded.slots).toEqual(legs.slots);
+    });
+
+    it('round-trips them in a schedule code', () =>
+    {
+        const plan = new Schedule({ name: 'Block', startDate: LocalDate.of(2026, 10, 5), days: [[legs], [], [], [legs], [], [], []] });
+        const decoded = asSchedule(ShareCodec.decode(ShareCodec.encodeSchedule(plan)));
+        expect(decoded.days[0][0].groups).toEqual([0, 0, 1, 1]);
+        expect(decoded.days[3][0].slots).toEqual(legs.slots);
+    });
+
+    it('writes the new keys only where they apply, so other codes are unchanged', () =>
+    {
+        const plain = JSON.stringify(ShareCodec.routineToJson(push));
+        for (const key of ['warmup', 'bodyweight', 'muscles', 'group'])
+        {
+            expect(plain).not.toContain(`"${key}":`);
+        }
+        expect(ShareCodec.slotGroupToJson(RoutineSlot.single(curl))).toEqual({});
+        expect(ShareCodec.slotGroupToJson(legs.slots[2])).toEqual({ group: 1 });
+        const squatJson = ShareCodec.exerciseToJson(warmedSquat);
+        expect(squatJson.sets).toEqual([{ value: 5, weight: 95, note: 'easy', warmup: true }, { value: 5, weight: 185, note: '' }, { value: 5, weight: 185, note: '' }]);
+        expect(squatJson.muscles).toEqual(['glutes', 'quads']);
+        expect('bodyweight' in squatJson).toBe(false);
+        expect(ShareCodec.exerciseToJson(dips).bodyweight).toBe(true);
+    });
+
+    // A reader that does not know warm-ups takes "same values for all sets" to cover every set, and would flatten the exercise to its first warm-up.
+    it('writes an exercise with warm-ups as not uniform, and reads the flag back from its working sets', () =>
+    {
+        expect(warmedSquat.uniformSets).toBe(true);
+        expect(ShareCodec.exerciseToJson(warmedSquat).uniformSets).toBe(false);
+        expect(ShareCodec.exerciseToJson(curl).uniformSets).toBe(true);
+        const decode = (exercise : Exercise) : Exercise => asRoutine(ShareCodec.decode(ShareCodec.encodeRoutine(new Routine({ name: 'One', slots: [RoutineSlot.single(exercise)] })))).slots[0].primary;
+        expect(decode(warmedSquat).uniformSets).toBe(true);
+        const pyramid = warmedSquat.copy({ uniformSets: false, sets: [warmedSquat.sets[0], new ExerciseSet(5, 185), new ExerciseSet(3, 205)] });
+        expect(decode(pyramid).uniformSets).toBe(false);
+        // Without warm-ups the stored flag is passed on as it is.
+        expect(decode(curl.copy({ uniformSets: false })).uniformSets).toBe(false);
+    });
+
+    it('drops what it cannot use from a code', () =>
+    {
+        const exercise = (extra : object) : object => ({ name: 'Lift', sets: [{ value: 5, weight: 100 }], ...extra });
+        const decoded = asRoutine(ShareCodec.decode(routineCode([
+            { options: [exercise({ barExercise: true, bodyweight: true, muscles: ['chest', 'wings', 7, 'chest'] })], group: -3 },
+            { options: [exercise({ bodyweight: true, muscles: 'core' })], group: 'x' },
+            { options: [exercise({})], group: 2 }
+        ])));
+        const [barbell, body, lone] = decoded.primaryExercises;
+        // A barbell lift is loaded by the bar, so it cannot also be a bodyweight exercise.
+        expect([barbell.barExercise, barbell.bodyweight]).toEqual([true, false]);
+        expect(barbell.muscleGroups).toEqual([MuscleGroup.CHEST]);
+        expect(body.bodyweight).toBe(true);
+        expect(body.muscleGroups).toEqual([]);
+        expect(lone.muscleGroups).toEqual([]);
+        // A negative or unreadable group means none, and a group nobody shares is not a superset.
+        expect(decoded.groups).toEqual([0, 0, 0]);
+    });
+
+    it('reads a code from before these existed as plain sets, loaded exercises and unlinked slots', () =>
+    {
+        const decoded = asRoutine(ShareCodec.decode(routineCode([
+            { preferred: 0, options: [{ name: 'Squat', uniformSets: true, barExercise: true, sets: [{ value: 5, weight: 185, note: '' }, { value: 5, weight: 185, note: '' }] }] },
+            { preferred: 0, options: [{ name: 'Pull-ups', uniformSets: true, sets: [{ value: 8, weight: 0, note: '' }] }] }
+        ])));
+        expect(decoded.hasSupersets).toBe(false);
+        expect(decoded.primaryExercises.map((exercise) => [exercise.bodyweight, exercise.muscleGroups.length, exercise.warmupCount, exercise.uniformSets])).toEqual([[false, 0, 0, true], [false, 0, 0, true]]);
+    });
+
+    it('links slots by any shared number, whatever the sender used', () =>
+    {
+        const slot = (group : number) : object => ({ options: [{ name: `Lift ${group}`, sets: [{ value: 5, weight: 100 }] }], group });
+        expect(asRoutine(ShareCodec.decode(routineCode([slot(7), slot(7), slot(7), slot(3), slot(3)]))).groups).toEqual([1, 1, 1, 2, 2]);
+    });
+
+    it('keeps warm-ups marked in shared history', () =>
+    {
+        const linked = warmedSquat.copy({ id: 1, syncId: '00000000000000a1' });
+        const routine = new Routine({ id: 7, syncId: '00000000000000b1', name: 'Legs', slots: [RoutineSlot.single(linked)] });
+        const plan = new Schedule({ id: 3, syncId: '00000000000000c1', name: 'Block', startDate: LocalDate.of(2026, 10, 5), days: [[routine], [], [], [], [], [], []] });
+        const logged = new ProgressEntry({
+            exerciseId: 1,
+            routineId: 7,
+            scheduleId: 3,
+            date: LocalDate.of(2026, 10, 5),
+            completedAt: 1234,
+            metric: ExerciseMetric.REPS,
+            weightUnit: WeightUnit.LBS,
+            distanceUnit: DistanceUnit.METERS,
+            sets: [new ExerciseSet(5, 95, '', false, null, true), new ExerciseSet(5, 185), new ExerciseSet(5, 185, '', true)]
+        });
+        const payload = ShareCodec.decode(ShareCodec.encodeSchedule(plan, { progress: [logged], completions: [] }));
+        if (payload.kind !== 'schedule' || payload.history == null)
+        {
+            throw new Error('Expected a schedule with history');
+        }
+        const shared = payload.history.progress[0].entry;
+        expect(shared.sets.map((set) => [set.warmup, set.skipped])).toEqual([[true, false], [false, false], [false, true]]);
+        expect(shared.workingSets).toHaveLength(1);
+    });
+
+    it('carries them through a backup file', () =>
+    {
+        const exercises = [warmedSquat.copy({ id: 1 }), dips.copy({ id: 2 }), curl.copy({ id: 3 }), raise.copy({ id: 4 })];
+        const routine = new Routine({ id: 9, name: 'Legs', slots: [RoutineSlot.single(exercises[0]), RoutineSlot.single(exercises[1]), new RoutineSlot([exercises[2]], 0, 1), new RoutineSlot([exercises[3]], 0, 1)] });
+        const logged = new ProgressEntry({
+            exerciseId: 1,
+            routineId: 9,
+            scheduleId: null,
+            date: LocalDate.of(2026, 10, 5),
+            completedAt: 1234,
+            metric: ExerciseMetric.REPS,
+            weightUnit: WeightUnit.LBS,
+            distanceUnit: DistanceUnit.METERS,
+            sets: [new ExerciseSet(5, 95, '', false, 1000, true), new ExerciseSet(5, 185, '', false, 1100)]
+        });
+        const text = BackupCodec.encode({ exportedAt: 1, exercises, routines: [routine], schedules: [], completions: [], progress: [logged] });
+        const data = BackupCodec.decode(text, LocalDate.of(2026, 10, 6));
+        expect(data.exercises.map((exercise) => [exercise.id, exercise.bodyweight, exercise.muscleGroups.map((group) => group.storageKey), exercise.warmupCount])).toEqual([
+            [1, false, ['glutes', 'quads'], 1],
+            [2, true, ['chest', 'triceps'], 0],
+            [3, false, [], 0],
+            [4, false, [], 0]
+        ]);
+        expect(data.exercises[0].sets).toEqual(warmedSquat.sets);
+        expect(data.routines[0].groups).toEqual([0, 0, 1, 1]);
+        expect(data.progress[0].sets).toEqual(logged.sets);
+        // A file from before these features has none of the keys and reads as it always did.
+        const plain = BackupCodec.encode({ exportedAt: 1, exercises: [curl.copy({ id: 3 })], routines: [new Routine({ id: 9, name: 'Curls', slots: [RoutineSlot.single(curl.copy({ id: 3 }))] })], schedules: [], completions: [], progress: [] });
+        for (const key of ['warmup', 'bodyweight', 'muscles', 'group'])
+        {
+            expect(plain).not.toContain(`"${key}":`);
+        }
     });
 });
 

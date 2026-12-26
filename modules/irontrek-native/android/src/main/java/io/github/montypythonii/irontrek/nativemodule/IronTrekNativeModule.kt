@@ -2,8 +2,10 @@ package io.github.montypythonii.irontrek.nativemodule
 
 import android.app.Activity
 import android.app.UiModeManager
+import android.content.ContentResolver
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -12,6 +14,7 @@ import androidx.core.app.NotificationManagerCompat
 import expo.modules.kotlin.Promise
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
+import kotlin.concurrent.thread
 
 /*
  * IronTrekNativeModule
@@ -21,8 +24,10 @@ class IronTrekNativeModule : Module()
 {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var pendingWake : Runnable? = null
+    private var deadlineLock : DeadlineWakeLock? = null
+
+    @Volatile
     private var pendingDocument : PendingDocument? = null
-    private var initialIntentConsumed = false
 
     private val context : Context
         get() = requireNotNull(appContext.reactContext) { "React context is not available" }.applicationContext
@@ -36,9 +41,14 @@ class IronTrekNativeModule : Module()
             WorkoutTimerService.skipRestListener = { sendEvent(EVENT_SKIP_REST, mapOf<String, Any?>()) }
         }
 
+        // Runs when JavaScript goes away, which includes a reload that never unmounts the workout screen. The notification would otherwise stay behind with a Skip action that reaches nothing.
         OnDestroy {
             WorkoutTimerService.skipRestListener = null
+            SharedTextInbox.detach()
             cancelPendingWake()
+            pendingDocument?.promise?.resolve(false)
+            pendingDocument = null
+            appContext.reactContext?.applicationContext?.let { runCatching { WorkoutTimerService.stop(it) } }
         }
 
         Function("updateWorkoutNotification") { title : String, body : String, endTimeMillis : Double, showSkip : Boolean ->
@@ -56,9 +66,10 @@ class IronTrekNativeModule : Module()
             Unit
         }
 
-        // A main-looper callback keeps firing while the activity is paused, unlike JavaScript timers.
+        // A main-looper callback keeps firing while the activity is paused, unlike JavaScript timers. Its clock stops when the device sleeps, so the CPU is kept awake until the deadline has been handled. The new hold is taken before the old wake is dropped so the lock is never let go in between.
         Function("scheduleWake") { atMillis : Double ->
-            cancelPendingWake()
+            deadlineLock().holdUntil(atMillis.toLong())
+            removePendingWake()
             val delay = (atMillis.toLong() - System.currentTimeMillis()).coerceAtLeast(0L)
             val runnable = Runnable {
                 pendingWake = null
@@ -91,11 +102,10 @@ class IronTrekNativeModule : Module()
             (appContext.currentActivity ?: context).startActivity(intent)
         }
 
-        // Text shared to the app before JavaScript was ready; read once so a later resume does not re-import it.
+        // Text handed to the app before JavaScript could take it: a share that arrived while it was loading, else the one the app was launched with (handed out once per launch, even across process death). Calling this also tells the inbox that JavaScript is listening, so later shares arrive as events.
         Function("consumeInitialSharedText") {
-            if (initialIntentConsumed) return@Function null
-            initialIntentConsumed = true
-            sharedText(appContext.currentActivity?.intent)
+            SharedTextInbox.attach { text -> sendEvent(EVENT_SHARED_TEXT, mapOf("text" to text)) }
+            SharedTextInbox.takeInitial(appContext.currentActivity)
         }
 
         Function("getDynamicPalette") {
@@ -117,20 +127,28 @@ class IronTrekNativeModule : Module()
             Unit
         }
 
+        // One picker at a time. A second request used to abandon the first, whose file the picker had already created, and left it empty; it is now answered "not saved" and the first carries on.
         AsyncFunction("saveDocument") { fileName : String, mimeType : String, content : String, promise : Promise ->
             val activity = appContext.currentActivity
-            if (activity == null)
+            if (activity == null || pendingDocument != null)
             {
                 promise.resolve(false)
                 return@AsyncFunction
             }
-            pendingDocument?.promise?.resolve(false)
             pendingDocument = PendingDocument(content, promise)
             val intent = Intent(Intent.ACTION_CREATE_DOCUMENT)
                 .addCategory(Intent.CATEGORY_OPENABLE)
                 .setType(mimeType)
                 .putExtra(Intent.EXTRA_TITLE, fileName)
-            activity.startActivityForResult(intent, REQUEST_CREATE_DOCUMENT)
+            try
+            {
+                activity.startActivityForResult(intent, REQUEST_CREATE_DOCUMENT)
+            }
+            catch (e : Exception)
+            {
+                pendingDocument = null
+                promise.reject("ERR_SAVE_DOCUMENT", "No app on this device can save the file", e)
+            }
         }
 
         OnActivityResult { activity, payload ->
@@ -143,34 +161,46 @@ class IronTrekNativeModule : Module()
                 pending.promise.resolve(false)
                 return@OnActivityResult
             }
-            try
-            {
-                activity.contentResolver.openOutputStream(uri, "wt")?.use { stream -> stream.write(pending.content.toByteArray(Charsets.UTF_8)) }
-                    ?: throw IllegalStateException("Could not open the chosen file")
-                pending.promise.resolve(true)
-            }
-            catch (e : Exception)
-            {
-                pending.promise.reject("ERR_SAVE_DOCUMENT", e.message ?: "Could not write the file", e)
-            }
+            // This callback runs on the main thread, and a slow or cloud-backed location would freeze the app for as long as the write takes.
+            val resolver = activity.applicationContext.contentResolver
+            thread(name = "irontrek-save-document") { writeDocument(resolver, uri, pending) }
         }
 
+        // Normally the activity has already reported the intent (see SharedTextInbox); this covers a build whose MainActivity lacks that call.
         OnNewIntent { intent ->
-            sharedText(intent)?.let { sendEvent(EVENT_SHARED_TEXT, mapOf("text" to it)) }
+            SharedTextInbox.offer(intent)
         }
     }
 
-    private fun cancelPendingWake()
+    private fun deadlineLock() : DeadlineWakeLock
+    {
+        return deadlineLock ?: DeadlineWakeLock(context).also { deadlineLock = it }
+    }
+
+    private fun removePendingWake()
     {
         pendingWake?.let { mainHandler.removeCallbacks(it) }
         pendingWake = null
     }
 
-    // Text shared from another app is treated as a share code candidate; the import screen validates it.
-    private fun sharedText(intent : Intent?) : String?
+    private fun cancelPendingWake()
     {
-        if (intent?.action != Intent.ACTION_SEND) return null
-        return intent.getStringExtra(Intent.EXTRA_TEXT)?.trim()?.takeIf { it.isNotEmpty() }
+        removePendingWake()
+        deadlineLock?.release()
+    }
+
+    private fun writeDocument(resolver : ContentResolver, uri : Uri, pending : PendingDocument)
+    {
+        try
+        {
+            resolver.openOutputStream(uri, "wt")?.use { stream -> stream.write(pending.content.toByteArray(Charsets.UTF_8)) }
+                ?: throw IllegalStateException("Could not open the chosen file")
+            pending.promise.resolve(true)
+        }
+        catch (e : Exception)
+        {
+            pending.promise.reject("ERR_SAVE_DOCUMENT", e.message ?: "Could not write the file", e)
+        }
     }
 
     /*

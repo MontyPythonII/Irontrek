@@ -47,9 +47,19 @@ class WorkoutTimerService : Service()
                 )
             }
         }
-        // Every start must be answered with startForeground, so re-post the last ongoing notification even for action intents.
-        val notification = lastOngoing ?: buildOngoing("Workout in progress", "", null, false).also { lastOngoing = it }
-        try
+        // Every start must be answered with startForeground, so re-post the last ongoing notification even for action intents. A refusal (starting from the background can be refused) ends the service: the in-app timers still work, only the notification is lost.
+        val shown = showOngoing(lastOngoing ?: buildOngoing("Workout in progress", "", null, false).also { lastOngoing = it })
+        if (!shown || intent?.action == ACTION_STOP)
+        {
+            // Stopping by start id leaves the service running when a newer command is already on its way, as when one workout ends and the next begins. Stopping outright there would bring the service down with that start unanswered, which Android punishes by killing the app.
+            stopSelf(startId)
+        }
+        return START_NOT_STICKY
+    }
+
+    private fun showOngoing(notification : Notification) : Boolean
+    {
+        return try
         {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
             {
@@ -59,13 +69,12 @@ class WorkoutTimerService : Service()
             {
                 startForeground(ONGOING_ID, notification)
             }
+            true
         }
         catch (e : Exception)
         {
-            // Starting from the background can be refused; the in-app timers still work, only the notification is lost.
-            stopSelf()
+            false
         }
-        return START_NOT_STICKY
     }
 
     private fun buildOngoing(title : String, body : String, endTimeMillis : Long?, showSkip : Boolean) : Notification
@@ -134,6 +143,7 @@ class WorkoutTimerService : Service()
         private const val ACTION_UPDATE = "io.github.montypythonii.irontrek.timer.UPDATE"
         private const val ACTION_ALERT = "io.github.montypythonii.irontrek.timer.ALERT"
         private const val ACTION_SKIP_REST = "io.github.montypythonii.irontrek.timer.SKIP_REST"
+        private const val ACTION_STOP = "io.github.montypythonii.irontrek.timer.STOP"
         private const val EXTRA_TITLE = "title"
         private const val EXTRA_BODY = "body"
         private const val EXTRA_END_TIME = "endTime"
@@ -149,6 +159,10 @@ class WorkoutTimerService : Service()
         @Volatile
         var skipRestListener : (() -> Unit)? = null
 
+        // Whether the service has been asked to run and not yet to stop, so a stop with nothing to stop does not start it.
+        @Volatile
+        private var requested = false
+
         fun update(context : Context, title : String, body : String, endTimeMillis : Long?, showSkip : Boolean)
         {
             val intent = Intent(context, WorkoutTimerService::class.java)
@@ -158,6 +172,7 @@ class WorkoutTimerService : Service()
                 .putExtra(EXTRA_END_TIME, endTimeMillis ?: 0L)
                 .putExtra(EXTRA_SHOW_SKIP, showSkip)
             ContextCompat.startForegroundService(context, intent)
+            requested = true
         }
 
         fun alert(context : Context, title : String, body : String)
@@ -167,11 +182,23 @@ class WorkoutTimerService : Service()
                 .putExtra(EXTRA_TITLE, title)
                 .putExtra(EXTRA_BODY, body)
             ContextCompat.startForegroundService(context, intent)
+            requested = true
         }
 
+        // The stop is sent as a command like the updates. Commands are handled in order on the main thread, so it lands behind any update still queued; a direct stopService can overtake one, and Android kills an app whose startForegroundService call is never answered with startForeground.
         fun stop(context : Context)
         {
-            context.stopService(Intent(context, WorkoutTimerService::class.java))
+            if (!requested) return
+            requested = false
+            val service = Intent(context, WorkoutTimerService::class.java)
+            try
+            {
+                ContextCompat.startForegroundService(context, Intent(service).setAction(ACTION_STOP))
+            }
+            catch (e : Exception)
+            {
+                context.stopService(service)
+            }
         }
 
         // Channels are idempotent to create; the alerts channel carries sound and vibration, the progress channel is silent.

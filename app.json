@@ -94,7 +94,8 @@
         {
           "color": "#121315"
         }
-      ]
+      ],
+      "./plugins/withSharedTextInbox"
     ]
   }
 }
